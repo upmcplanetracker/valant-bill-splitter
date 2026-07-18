@@ -169,6 +169,8 @@ def main():
         full_path = os.path.join(INPUT_DIR, pdf)
         try:
             process_pdf(full_path, args.dry_run)
+        except pypdf.errors.PdfReadError as e:
+            print(f"ERROR: {pdf} is corrupted or encrypted: {e}")
         except Exception as e:
             print(f"ERROR processing {pdf}: {e}")
         else:
