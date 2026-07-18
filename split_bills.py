@@ -42,7 +42,7 @@ def calculate_days_overdue(text: str):
     if not matches:
         return None
 
-    service_date = datetime.strptime(matches[0], '%m/%d/%Y')
+    service_date = min(datetime.strptime(m, '%m/%d/%Y') for m in matches)
     today = datetime.now()
     delta = (today - service_date).days
 
