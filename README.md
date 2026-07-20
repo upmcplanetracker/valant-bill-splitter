@@ -1,227 +1,262 @@
-Valant EHR PDF Bill Splitter
-============================
+# Valant EHR PDF Bill Splitter
 
-A Python tool that takes a single combined‑patient billing PDF (or multiple PDFs) exported from Valant EHR and splits them into individual patient‑facing bills. Each output file is named with the patient name, the current date, and the actual aging bucket based on the service date—bypassing the known Valant bug where all columns display “0‑30”.
+A Python tool that splits combined-patient billing PDFs exported from Valant EHR into individual patient-facing bills. Each output file is named with the patient name, the run date, and the actual aging bucket based on the real service date — bypassing the known Valant bug where all columns display "0-30".
 
-* * *
+---
 
-Features
---------
+## Features
 
-*   **Cross‑platform** – works on Linux, macOS, and Windows
-*   **Multi‑page bills** – correctly reassembles bills that span several pages
-*   **Automatic aging** – reads the real service date from the activity table, ignores the currently buggy “0‑30 Days” header
-*   **Four standard buckets** – 0‑30, 31‑60, 61‑90, 90+ (configurable)
-*   **Smart filename sanitisation** – removes characters unsafe for the file system
-*   **Duplicate handling** – appends a counter (`_1`, `_2`, …) if a file already exists
-*   **Dry‑run mode** – preview results without writing any files
-*   **Optional deletion** – move original PDFs to a `processed/` folder after successful splitting, or a `failed/` folder if the PDF is unreadable
-*   **Concurrency safety** – the provided launcher scripts (`run.sh`/`run.bat`) use a file lock to prevent overlapping executions
-*   **Valant export filter** – only processes PDFs named like `Statements_YYYYMMDD_HHMMSS_NNNN.pdf` (the standard Valant Statements export format), ignoring any other PDFs accidentally left in the input folder
-*   **Privacy‑friendly** – no network access, all processing local
+| Feature | Description |
+|---------|-------------|
+| **Cross-platform** | Linux, macOS, and Windows |
+| **Multi-page bills** | Correctly reassembles bills that span several pages |
+| **Real aging buckets** | Reads service dates from the activity table; ignores the buggy "0-30 Days" header |
+| **Four standard buckets** | 0-30, 31-60, 61-90, 90+ (configurable) |
+| **Smart filename sanitization** | Removes characters unsafe for the filesystem |
+| **Duplicate handling** | Appends a counter (`_1`, `_2`, …) if a file already exists |
+| **Content deduplication** | Skips re-writing identical PDFs on re-runs |
+| **Dry-run mode** | Preview results without writing any files |
+| **Optional cleanup** | Move originals to `processed/` on success, `failed/` on error |
+| **Concurrency safety** | Launcher scripts use file locks to prevent overlapping executions |
+| **Strict mode** | Abort on data quality issues instead of silently using defaults |
+| **Reproducible runs** | Override the as-of date for consistent aging calculations |
+| **Privacy-friendly** | No network access; all processing is local |
 
-* * *
+---
 
-Requirements
-------------
+## Requirements
 
-*   Python 3.9 or newer
-*   pip (Python package manager)
+- Python 3.9 or newer
+- pip (Python package manager)
 
-* * *
+---
 
-Installing Python
------------------
+## Installing Python
 
 ### Linux (Ubuntu / Debian)
 
-    sudo apt update
-    sudo apt install python3 python3-venv python3-pip
+```bash
+sudo apt update
+sudo apt install python3 python3-venv python3-pip
+```
 
 ### macOS
 
-    brew install python
+```bash
+brew install python
+```
 
 ### Windows
 
-Download the installer from [python.org](https://www.python.org/downloads/) and **check “Add Python to PATH”** during installation.
+Download the installer from [python.org](https://www.python.org/downloads/) and **check "Add Python to PATH"** during installation.
 
-**Note for Linux users:** On many distributions, the command `python` is not available—only `python3` is. If `python` gives a “command not found” error, use `python3` throughout these instructions.
+> **Note:** On many Linux distributions, only `python3` is available — `python` may not exist. Use `python3` throughout if `python` gives a "command not found" error.
 
-* * *
+---
 
-Setup
------
+## Setup
 
-1.  **Clone the repository**
-    
-        git clone https://github.com/upmcplanetracker/valant-bill-splitter.git
-        cd valant-bill-splitter
-    
-2.  **Create a virtual environment**
-    
-        python3 -m venv venv   # or 'python' if that works on your system
-    
-3.  **Activate the virtual environment**
-    
-    You _must_ activate the virtual environment before installing dependencies or running the script. This prevents conflicts with system packages.
-    
-    *   Linux / macOS: `source venv/bin/activate`
-    *   Windows: `venv\Scripts\Activate.ps1` (PowerShell) or `venv\Scripts\activate.bat` (Command Prompt)
-4.  **Install dependencies**
-    
-        pip install -r requirements.txt
-    
-5.  **Configure directories**
-    
-    Edit `split_bills.py` and set the two variables near the top:
-    
-        INPUT_DIR = "path/to/your/input_pdfs"          # where you drop the Valant export(s)
-        OUTPUT_DIR = "path/to/your/output_bills"       # where individual PDFs will appear
-    
-    You may use relative paths (e.g., `./input_pdfs`) or absolute paths (e.g., `/home/user/valant_bills`). Trailing slashes are optional.
-    
-* * *
+### 1. Clone the repository
 
-Usage
------
+```bash
+git clone https://github.com/upmcplanetracker/valant-bill-splitter.git
+cd valant-bill-splitter
+```
 
-1.  Place your Valant‑exported PDF(s) inside the **input directory** (the one you set as `INPUT_DIR`).  
-    _Only files named like `Statements_20260618_075440_3091.pdf` will be processed; other PDFs are automatically skipped._
-2.  Run the script:
+### 2. Create a virtual environment
 
-### Standard run (files saved)
+```bash
+python3 -m venv venv
+```
 
-    python split_bills.py
+### 3. Activate the virtual environment
+
+You **must** activate the virtual environment before installing dependencies or running the script.
+
+| Platform | Command |
+|----------|---------|
+| Linux / macOS | `source venv/bin/activate` |
+| Windows (PowerShell) | `venv\Scripts\Activate.ps1` |
+| Windows (Command Prompt) | `venv\Scripts\activate.bat` |
+
+### 4. Install dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+---
+
+## Usage
+
+### Basic run
+
+Place your Valant-exported PDF(s) in the input directory, then run:
+
+```bash
+python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills
+```
+
+Only files matching the Valant Statements export pattern (`Statements_YYYYMMDD_HHMMSS_NNNN.pdf`) are processed.
 
 ### Dry run (preview only)
 
-    python split_bills.py --dry-run
+```bash
+python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --dry-run
+```
 
-### Delete originals after splitting
+### Delete originals after successful splitting
 
-    python split_bills.py --delete-originals
+```bash
+python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --delete-originals
+```
 
-When `--delete-originals` is used, each input PDF is moved to a `processed/` subfolder after it has been successfully split (or to `failed/` if an error occurs). Without the flag, the original files are left untouched.
+Originals are moved to `processed/` on success, or `failed/` if an error occurs.
 
-### Shortcut launchers (Linux / macOS / Windows)
+### Specify a reference date for aging
 
-Use the provided launcher scripts – they automatically activate the virtual environment, switch to the project directory, and pass any arguments to `split_bills.py`.
+```bash
+python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --as-of-date 2026-07-20
+```
 
-**Make the launcher executable (Linux/macOS only):**
+Useful for reproducible runs or backdating calculations.
 
-    chmod +x run.sh
+### Strict mode (abort on data quality issues)
 
-*   **Linux / macOS:**
-    
-        ./run.sh --dry-run
-        ./run.sh --delete-originals
-    
-*   **Windows:**
-    
-        run.bat --dry-run
-        run.bat --delete-originals
-    
+```bash
+python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --strict
+```
 
-**Note:** The launcher scripts include a file lock so only one instance can run at a time.
+In strict mode, the script aborts instead of falling back to "Unknown_Patient" or omitting the aging bucket.
 
-**Where to run from:** If you don’t use the launcher scripts, you must run `python split_bills.py` from inside the **project directory** (`valant-bill-splitter/`). The script uses relative paths by default, so being in the right folder matters. The launchers handle this automatically.
+### Verbose logging
 
-* * *
+```bash
+python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills -v
+```
 
-Configuration Reference
------------------------
-
-The following constants in `split_bills.py` control the behaviour. **You must edit them directly in the script** (there is no config file).
-
-| Variable | Default | Description |
-|---|---|---|
-| `INPUT_DIR` | `"change_to_your_pdf_input_directory"` | Directory containing the raw Valant PDFs |
-| `OUTPUT_DIR` | `"change_to_your_pdf_output_directory"` | Directory where split bills are saved |
-| `BILL_START_MARKER` | `"ADDRESSEE:"` (case‑insensitive) | Text that marks the first page of a new patient bill |
-| `PDF_NAME_PATTERN` | `Statements_\d{8}_\d{6}_\d{4}\.pdf$` | Regex that incoming PDF filenames must match (Valant Statements export format) |
-| `DATE_REF_PATTERN` | *internal* | Regex used to locate service dates in the activity table |
-
-If Valant changes their layout or export filename format in the future, you may need to adjust `BILL_START_MARKER` and/or `PDF_NAME_PATTERN`.
-
-* * *
-
-How It Works
-------------
-
-1.  The script scans `INPUT_DIR` for `.pdf` files that match the `Statements_YYYYMMDD_HHMMSS_NNNN.pdf` pattern (Valant exports).
-2.  For each matching PDF, it reads page by page looking for `ADDRESSEE:`.
-3.  When the marker is found, the current patient’s bill is finalised and a new bill starts.
-4.  The entire text of the patient’s bill is collected.
-5.  The script isolates the **activity table** by looking for the block between `Date Ref` and `0‑30 Days`.
-6.  Inside that block, it extracts the first occurrence of a date followed by a reference number – this is the **true service date**.
-7.  The days overdue are calculated and mapped to a standard aging bucket:
-    *   **0‑30 days** → `0-30`
-    *   **31‑60 days** → `31-60`
-    *   **61‑90 days** → `61-90`
-    *   **91+ days** → `90+`
-8.  The output filename is formed as:  
-    `Patient Name - MM-DD-YYYY - Bucket.pdf`  
-    (the date is the current date, not the service date).
-9.  If a file with the same name already exists, a counter is appended (`_1`, `_2`, …).
-
-* * *
-
-Output Example
---------------
-
-    output_bills/
-    ├── John Doe - 6-18-2026 - 31-60.pdf
-    ├── Jane Smith - 6-18-2026 - 0-30.pdf
-    ├── Unknown Patient - 6-18-2026 - 90+.pdf
-    └── John Doe - 6-18-2026 - 31-60_1.pdf   (duplicate avoided)
-
-* * *
-
-Troubleshooting
----------------
-
-| Symptom | Likely cause | Solution |
-|---|---|---|
-| `No PDF files found` | Input directory is empty, path is wrong, or files don't match the required name pattern | Check `INPUT_DIR`; place Valant Statements PDFs inside it |
-| `Another instance is running` | A previous run is still active or crashed | Remove the lock file: `rm /tmp/splitbills.lock` (Linux/macOS) or delete `%TEMP%\splitbills.lock` (Windows) |
-| Error processing a PDF | Corrupted PDF or unexpected format | The file is moved to `failed/`; open it manually and re‑save as PDF |
-| Bucket always `0-30` | Table markers not found | Try running with a single small PDF and inspect the extracted text. Ensure `BILL_START_MARKER` matches |
-| Patient name contains an address | The line after `ADDRESSEE:` is a street address | The script attempts to strip house numbers; if it fails, adjust the regex inside `process_pdf()` |
-| `ModuleNotFoundError: No module named 'pypdf'` | Dependencies not installed | Run `pip install -r requirements.txt` inside the activated venv |
-| `externally-managed-environment` error when running `pip` | You forgot to activate the virtual environment first | `source venv/bin/activate` (Linux/macOS) or `venv\Scripts\activate` (Windows) then run pip again |
-
-* * *
-
-FAQ
 ---
 
-**Can I process multiple PDFs at once?** Yes. All matching PDF files found in `INPUT_DIR` are processed sequentially.
+## Launcher Scripts
 
-**Does this tool send any data over the internet?** No. Everything runs offline on your machine.
+Provided launcher scripts automatically activate the virtual environment, switch to the project directory, and pass all arguments through to `split_bills.py`.
 
-**What if a patient has more than one bill in the same PDF?** Each time `ADDRESSEE:` appears, a new bill is started. Multiple bills for the same patient will generate separate files (with duplication counters if the exact same filename would occur).
+### Linux / macOS
 
-**Is the aging bucket based on today’s date or the export date?** Today’s date (the moment you run the script) and the date of service. If you need a different reference date, modify the `today` variable in `calculate_days_overdue()`.
+```bash
+chmod +x run.sh
+./run.sh -i /path/to/input_pdfs -o /path/to/output_bills --dry-run
+./run.sh -i /path/to/input_pdfs -o /path/to/output_bills --delete-originals
+```
 
-**Can I change the aging buckets?** Absolutely. Edit the thresholds inside `calculate_days_overdue()` – the logic is straightforward.
+### Windows
 
-**Do I have to name my PDFs in a special way?** Yes. The script only processes files matching the Valant Statements export pattern: `Statements_YYYYMMDD_HHMMSS_NNNN.pdf`. This prevents accidentally splitting the wrong PDFs. If your exports have a different name, adjust `PDF_NAME_PATTERN` in the script.
+```cmd
+run.bat -i C:\path\to\input_pdfs -o C:\path\to\output_bills --dry-run
+run.bat -i C:\path\to\input_pdfs -o C:\path\to\output_bills --delete-originals
+```
 
-* * *
+> **Note:** The launcher scripts include a file lock so only one instance can run at a time.
 
-License
--------
+---
+
+## Command-Line Reference
+
+| Flag | Short | Required | Default | Description |
+|------|-------|----------|---------|-------------|
+| `--input-dir` | `-i` | **Yes** | — | Directory containing raw Valant PDFs |
+| `--output-dir` | `-o` | **Yes** | — | Directory where split bills are saved |
+| `--as-of-date` | — | No | Today | Reference date for aging calculations (`YYYY-MM-DD`) |
+| `--dry-run` | — | No | `false` | Preview without writing files |
+| `--delete-originals` | — | No | `false` | Move originals to `processed/` or `failed/` |
+| `--strict` | — | No | `false` | Abort on unknown patients or unparseable dates |
+| `--pdf-pattern` | — | No | `Statements_\d{8}_\d{6}_\d+\.pdf$` | Regex for matching input filenames |
+| `--verbose` | `-v` | No | `false` | Enable debug logging |
+
+---
+
+## How It Works
+
+1. Scans the input directory for PDFs matching the Valant Statements export pattern.
+2. Reads page by page, looking for `ADDRESSEE:` to detect the start of a new patient bill.
+3. Collects all pages for each patient into a single PDF.
+4. Isolates the **activity table** by searching for boundary markers (`Date Ref`, `0-30 Days`, etc.).
+5. Extracts the earliest service date from the table using a tight regex (with a broader fallback in non-strict mode).
+6. Calculates days overdue against the as-of date and maps to a standard aging bucket:
+   - **0-30 days** → `0-30`
+   - **31-60 days** → `31-60`
+   - **61-90 days** → `61-90`
+   - **90+ days** → `90+`
+7. Names the output file: `Patient Name - MM-DD-YYYY - Bucket.pdf`
+8. Appends a counter (`_1`, `_2`, …) if the filename already exists.
+9. Skips re-writing identical content on re-runs using content hashing.
+
+---
+
+## Output Example
+
+```
+output_bills/
+├── John Doe - 07-20-2026 - 31-60.pdf
+├── Jane Smith - 07-20-2026 - 0-30.pdf
+├── Unknown_Patient - 07-20-2026 - 90+.pdf
+└── John Doe - 07-20-2026 - 31-60_1.pdf   # duplicate avoided
+```
+
+---
+
+## Troubleshooting
+
+| Symptom | Likely Cause | Solution |
+|---------|-------------|----------|
+| `No matching PDF files found` | Empty directory, wrong path, or filenames don't match the pattern | Check `-i` path; ensure files are named like `Statements_YYYYMMDD_HHMMSS_NNNN.pdf` |
+| `Another instance is running` | Previous run still active or crashed | Remove the lock file: `rm /tmp/splitbills.lock` (Linux/macOS) or `del %TEMP%\splitbills.lock` (Windows) |
+| Error processing a PDF | Corrupted PDF or unexpected layout | File is moved to `failed/`; inspect and re-save as PDF |
+| Bucket always `0-30` | Table markers not found in the PDF | Run with `-v` to inspect extracted text; adjust `--pdf-pattern` if needed |
+| Patient name contains an address | The line after `ADDRESSEE:` is a street address | The script strips house numbers automatically; if it fails, inspect the PDF text extraction |
+| `ModuleNotFoundError: No module named 'pypdf'` | Dependencies not installed | Run `pip install -r requirements.txt` inside the activated venv |
+| `externally-managed-environment` | Virtual environment not activated | Activate venv first, then run `pip install` |
+
+---
+
+## FAQ
+
+**Can I process multiple PDFs at once?**
+Yes. All matching PDF files in the input directory are processed sequentially.
+
+**Does this tool send any data over the internet?**
+No. Everything runs offline on your machine.
+
+**What if a patient has more than one bill in the same PDF?**
+Each `ADDRESSEE:` starts a new bill. Multiple bills for the same patient generate separate files with duplication counters if needed.
+
+**Is the aging bucket based on today's date or the export date?**
+The as-of date (today by default, overridable with `--as-of-date`) and the service date from the activity table.
+
+**Can I change the aging buckets?**
+Yes. Edit the `AGING_BUCKETS` list in `split_bills.py`.
+
+**Do I have to name my PDFs in a special way?**
+By default, only files matching `Statements_YYYYMMDD_HHMMSS_NNNN.pdf` are processed. Use `--pdf-pattern` to override.
+
+**What changed from the original version?**
+- Paths are now required CLI arguments (no hardcoded defaults)
+- Added `--as-of-date` for reproducible runs
+- Added `--strict` mode for data quality enforcement
+- Added content deduplication on re-runs
+- Replaced `print()` with proper logging
+- Cross-platform date formatting
+- Tighter date extraction with fallback patterns
+- Better text handling across page boundaries
+
+---
+
+## License
 
 See the `LICENSE` file for details.
 
-* * *
+---
 
-Disclaimer
-----------
+## Disclaimer
 
-This tool is **not** affiliated with or endorsed by Valant EHR. It is an independent utility designed to aid in bill processing. You are solely responsible for ensuring HIPAA compliance when handling patient data. Always follow your organisation’s security and privacy policies.
-
-* * *
-
-Save this page as `README.html` for offline viewing, or copy the content into your repository's `README.md`.
+This tool is **not** affiliated with or endorsed by Valant EHR. It is an independent utility designed to aid in bill processing. You are solely responsible for ensuring HIPAA compliance when handling patient data. Always follow your organization's security and privacy policies.
