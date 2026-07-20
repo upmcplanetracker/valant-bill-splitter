@@ -15,7 +15,8 @@ if exist "%LOCKFILE%" (
 type nul > "%LOCKFILE%"
 
 if not exist "venv\Scripts\activate.bat" (
-    echo Virtual environment not found. Please run: python -m venv venv
+    echo ERROR: Virtual environment not found at %~dp0venv
+    echo Please run: python -m venv venv
     del "%LOCKFILE%"
     exit /b 1
 )
