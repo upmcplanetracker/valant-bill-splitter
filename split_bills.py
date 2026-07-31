@@ -3,20 +3,12 @@
 Valant EHR Billing PDF Splitter — Production Refactor
 
 Splits consolidated billing PDFs into individual patient bills with
-aging buckets. Addresses all robustness and maintainability issues
-from the original implementation.
+aging buckets.
 
-Changes from original:
-- CLI arguments for all paths (no hardcoded defaults)
-- Configurable --as-of-date for deterministic/reproducible runs
-- Strict mode: abort on unknown patients or unparseable dates
-- Tighter regex context for date extraction
-- Cross-platform date formatting
-- Better text accumulation across page boundaries
-- Configurable PDF name pattern
-- Idempotency: skip duplicates by content hash
-- Comprehensive logging instead of print()
-- Type hints throughout
+Fixes in this version:
+- Filters out non-service dates (birthdates, typos) by year sanity check.
+- Adds "Prepayment activity" as a table boundary anchor.
+- Better debug logging for date extraction.
 """
 
 import os
@@ -38,22 +30,25 @@ from pypdf import PdfReader, PdfWriter
 BILL_START_MARKER = "ADDRESSEE:"
 BILL_START_MARKER_LOWER = BILL_START_MARKER.lower()
 
-# Default pattern for Valant statement filenames; override with --pdf-pattern
 DEFAULT_PDF_PATTERN = r'Statements_\d{8}_\d{6}_\d+\.pdf$'
 
-# Tighter date regex: require it to be preceded by currency or table-like context
-# This avoids matching dates in patient addresses or notes
-DATE_PATTERN = re.compile(
-    r'(?:\$[\d,]+\.\d{2}|\d{1,2}/\d{1,2}/\d{4}\s+\d{3,6})\s+'  # context
-    r'(\d{1,2}/\d{1,2}/\d{4})\s+\d{3,6}'  # capture group: the date
-)
+# Simple date capture — we will sanity-check the year afterwards
+DATE_PATTERN = re.compile(r'(\d{1,2}/\d{1,2}/\d{4})')
 
-# Fallback broader pattern if tight match fails (used only in non-strict mode)
-DATE_PATTERN_FALLBACK = re.compile(r'(\d{1,2}/\d{1,2}/\d{4})\s+\d{3,6}')
-
-# Table boundary markers (more forgiving)
-TABLE_START_PATTERNS = [r'Date\s+Ref', r'Date/Ref', r'Service\s+Date']
-TABLE_END_PATTERNS = [r'0[-–]30\s+Days', r'Aging', r'Total\s+Balance']
+# Table boundary markers
+TABLE_START_PATTERNS = [
+    r'Date\s+Ref',
+    r'Date/Ref',
+    r'Service\s+Date',
+    r'Prepayment\s+activity',   # appears directly above table in Valant statements
+    r'Current:\s*\d+\.\d{2}',  # "Current: 0.00" box just above table
+]
+TABLE_END_PATTERNS = [
+    r'0\s*[-–]\s*30\s+Days',
+    r'Aging',
+    r'Total\s+Balance',
+    r'Please\s+detach',
+]
 
 # ── Logging Setup ───────────────────────────────────────────────────────────
 
@@ -98,36 +93,58 @@ def calculate_days_overdue(
 ) -> Optional[str]:
     """
     Isolate the activity table and find the true service date.
-
-    Uses tight regex first; falls back to broader match in non-strict mode.
-    Returns an aging bucket string or None (or raises in strict mode).
+    Ignores birthdates and other ancient dates via year sanity check.
     """
-    # Try to isolate table text using boundary markers
     table_text = _isolate_table(text)
+    raw_matches = DATE_PATTERN.findall(table_text)
 
-    # Attempt tight match first
-    matches = DATE_PATTERN.findall(table_text)
-
-    if not matches and not strict:
-        matches = DATE_PATTERN_FALLBACK.findall(table_text)
-
-    if not matches:
+    if not raw_matches:
         if strict:
-            raise ValueError(f"Could not determine service date from bill text. "
-                           f"Tried patterns: {DATE_PATTERN.pattern}, "
-                           f"{DATE_PATTERN_FALLBACK.pattern}")
+            raise ValueError(f"Could not determine service date from bill text.")
         logging.warning("No service date found in bill; omitting aging bucket")
         return None
 
-    service_date = min(datetime.strptime(m, '%m/%d/%Y') for m in matches)
+    # Filter to plausible service dates only (reject birthdates, typos, future dates)
+    plausible_dates = []
+    min_year = as_of_date.year - 5
+    max_year = as_of_date.year + 1
+
+    for m in raw_matches:
+        try:
+            dt = datetime.strptime(m, '%m/%d/%Y')
+        except ValueError:
+            continue
+        if min_year <= dt.year <= max_year:
+            plausible_dates.append(dt)
+        else:
+            logging.debug(f"  Rejected non-service date: {m}")
+
+    if not plausible_dates:
+        if strict:
+            raise ValueError(
+                f"Found {len(raw_matches)} date(s) but none were plausible service dates. "
+                f"Raw matches: {raw_matches}"
+            )
+        logging.warning(
+            f"Found {len(raw_matches)} date(s) but none were plausible service dates; "
+            f"omitting aging bucket"
+        )
+        return None
+
+    service_date = min(plausible_dates)
     delta = (as_of_date - service_date).days
 
-    # Determine bucket (reverse order: largest threshold first)
+    logging.debug(
+        f"  Raw dates: {raw_matches} | Plausible: "
+        f"{[d.strftime('%m/%d/%Y') for d in plausible_dates]} | "
+        f"Earliest: {service_date.strftime('%m/%d/%Y')} | Delta: {delta} days"
+    )
+
     for bucket in reversed(AGING_BUCKETS):
         if delta >= bucket.min_days:
             return bucket.label
 
-    return AGING_BUCKETS[0].label  # Should never reach here
+    return AGING_BUCKETS[0].label
 
 
 def _isolate_table(text: str) -> str:
@@ -150,7 +167,6 @@ def _isolate_table(text: str) -> str:
     if start_idx is not None and end_idx is not None and start_idx < end_idx:
         return text[start_idx:end_idx]
 
-    # Fallback: if we found either boundary, use it; otherwise use full text
     if start_idx is not None:
         return text[start_idx:]
     if end_idx is not None:
@@ -162,11 +178,6 @@ def _isolate_table(text: str) -> str:
 def extract_patient_name(text: str, strict: bool = False) -> str:
     """
     Pull patient name from the line containing ADDRESSEE:.
-
-    Heuristic chain:
-    1. Text on same line after marker
-    2. Next line (if it doesn't look like an address starting with digits)
-    3. Next line before first comma (if it looks like "123 Main St, City")
     """
     lines = [line.strip() for line in text.split("\n") if line.strip()]
 
@@ -182,17 +193,13 @@ def extract_patient_name(text: str, strict: bool = False) -> str:
             logging.debug(f"Found patient name on same line: {after}")
             return after
 
-        # Look at next line
         if i + 1 < len(lines):
             next_line = lines[i + 1]
-
-            # If next line starts with digits, it's likely an address
             if re.match(r'^\d+\s', next_line):
                 parts = next_line.split(',', 1)
                 if parts[0].strip():
                     logging.debug(f"Found patient name from address line: {parts[0].strip()}")
                     return parts[0].strip()
-
             logging.debug(f"Found patient name on next line: {next_line}")
             return next_line
 
@@ -223,19 +230,14 @@ def _save_bill(
     dry_run: bool,
     seen_hashes: set,
 ) -> Tuple[bool, str]:
-    """
-    Write the PDF with proper naming, or print dry-run message.
-
-    Returns (success, filename_or_message).
-    """
+    """Write the PDF with proper naming, or print dry-run message."""
     safe_name = clean_filename(patient_name)
-    date_str = as_of_date.strftime("%m-%d-%Y")  # Cross-platform, no %-flags
+    date_str = as_of_date.strftime("%m-%d-%Y")
 
     bucket_str = f" - {bucket}" if bucket else ""
     filename = f"{safe_name} - {date_str}{bucket_str}.pdf"
     output_path = output_dir / filename
 
-    # Collision handling
     counter = 1
     base_path = output_path
     while output_path.exists():
@@ -244,7 +246,6 @@ def _save_bill(
         )
         counter += 1
 
-    # Deduplication: skip if we've already written this exact content
     content_hash = compute_pdf_hash(writer)
     if content_hash in seen_hashes:
         logging.info(f"  [SKIP] Duplicate content: {output_path.name}")
@@ -270,12 +271,8 @@ def process_pdf(
     dry_run: bool,
     strict: bool,
     seen_hashes: set,
-) -> Tuple[int, int]:  # (bills_extracted, errors)
-    """
-    Process a single consolidated PDF.
-
-    Returns count of bills extracted and error count.
-    """
+) -> Tuple[int, int]:
+    """Process a single consolidated PDF."""
     logging.info(f"\nProcessing: {file_path.name}")
 
     try:
@@ -293,7 +290,6 @@ def process_pdf(
         text = page.extract_text() or ""
 
         if BILL_START_MARKER_LOWER in text.lower():
-            # Save previous patient's bill
             if current_writer:
                 try:
                     bucket = calculate_days_overdue(current_full_text, as_of_date, strict)
@@ -306,7 +302,6 @@ def process_pdf(
                 except Exception as e:
                     logging.error(f"  ERROR saving bill for '{current_patient}': {e}")
 
-            # Start new patient
             current_writer = PdfWriter()
             current_writer.add_page(page)
             try:
@@ -318,10 +313,8 @@ def process_pdf(
         else:
             if current_writer:
                 current_writer.add_page(page)
-                # Add newline separator to prevent word fusion across pages
                 current_full_text += "\n" + text
 
-    # Save final patient's bill
     if current_writer:
         try:
             bucket = calculate_days_overdue(current_full_text, as_of_date, strict)
@@ -404,7 +397,6 @@ def main() -> int:
     output_dir = Path(args.output_dir)
     as_of_date: datetime = args.as_of_date
 
-    # Validate directories
     if not input_dir.is_dir():
         logging.error(f"Input directory does not exist: {input_dir}")
         return 1
@@ -450,7 +442,6 @@ def main() -> int:
                 return 1
             continue
 
-        # Move original only if processing succeeded with no errors
         if args.delete_originals and not args.dry_run and errors == 0:
             dest = processed_dir / pdf_path.name
             shutil.move(str(pdf_path), str(dest))
