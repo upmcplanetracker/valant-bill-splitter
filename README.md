@@ -13,11 +13,12 @@ A Python tool that splits combined-patient billing PDFs exported from Valant EHR
 | **Real aging buckets** | Reads service dates from the activity table; ignores the buggy "0-30 Days" header |
 | **Four standard buckets** | 0-30, 31-60, 61-90, 90+ (configurable) |
 | **Smart filename sanitization** | Removes characters unsafe for the filesystem |
-| **Duplicate handling** | Appends a counter (`_1`, `_2`, …) if a file already exists |
-| **Content deduplication** | Skips re-writing identical PDFs on re-runs |
-| **Dry-run mode** | Preview results without writing any files |
-| **Optional cleanup** | Move originals to `processed/` on success, `failed/` on error |
-| **Concurrency safety** | Launcher scripts use file locks to prevent overlapping executions |
+| **Duplicate handling** | Appends a counter (`_1`, `_2`, …) if a file already exists; never overwrites |
+| **Content deduplication** | Bills already written by any earlier run are skipped, so re-runs and retries never create duplicates |
+| **Crash-safe writes** | Bills appear complete or not at all; an interrupted run is safe to simply re-run |
+| **Dry-run mode** | Preview results (including `_1` names and skips) without writing any files |
+| **Optional cleanup** | Move originals to `processed/` only when every bill from them was written |
+| **Concurrency safety** | A lock in the output directory prevents overlapping runs, however they are started |
 | **Strict mode** | Abort on data quality issues instead of silently using defaults |
 | **Reproducible runs** | Override the as-of date for consistent aging calculations |
 | **Privacy-friendly** | No network access; all processing is local |
@@ -111,7 +112,7 @@ python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --dry-run
 python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --delete-originals
 ```
 
-Originals are moved to `processed/` on success, or `failed/` if an error occurs.
+An original is moved to `processed/` only if every bill in it was written (or had already been written by an earlier run). If anything goes wrong, the original stays in the input directory so the next run retries it; bills that were already written are skipped, not duplicated. If `processed/` already has a file with the same name, the new one is saved as `..._1.pdf` rather than overwriting it.
 
 ### Specify a reference date for aging
 
@@ -119,7 +120,7 @@ Originals are moved to `processed/` on success, or `failed/` if an error occurs.
 python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --as-of-date 2026-07-20
 ```
 
-Useful for reproducible runs or backdating calculations.
+Useful for reproducible runs or backdating calculations. Without it, "today" is taken from the machine's local timezone — see [Running on a schedule or in a container](#running-on-a-schedule-or-in-a-container).
 
 ### Strict mode (abort on data quality issues)
 
@@ -127,7 +128,23 @@ Useful for reproducible runs or backdating calculations.
 python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --strict
 ```
 
-In strict mode, the script aborts instead of falling back to "Unknown_Patient" or omitting the aging bucket.
+In strict mode, each input file is fully checked before anything is written. If a patient name or service date can't be found, or pages appear before the first `ADDRESSEE:`, nothing from that file is written and the run stops with exit code 1.
+
+### Re-write bills that were already written
+
+```bash
+python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --force
+```
+
+Normally, bills already recorded in the output directory's manifest are skipped (see [Re-runs, retries and interruptions](#re-runs-retries-and-interruptions)). `--force` writes them again (with a `_1`, `_2`, … suffix if the name is taken).
+
+### Skip files that are still being copied
+
+```bash
+python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --min-age 60
+```
+
+Ignores input PDFs modified in the last 60 seconds; they are picked up on the next run. Recommended when the input folder is filled by a sync tool, network copy, or scanner while scheduled runs are active.
 
 ### Verbose logging
 
@@ -156,7 +173,7 @@ run.bat -i C:\path\to\input_pdfs -o C:\path\to\output_bills --dry-run
 run.bat -i C:\path\to\input_pdfs -o C:\path\to\output_bills --delete-originals
 ```
 
-> **Note:** The launcher scripts include a file lock so only one instance can run at a time.
+> **Note:** Only one run at a time can use an output directory. The lock lives in the output directory (`.split_bills.lock`, plus one in the input directory with `--delete-originals`) and is taken by `split_bills.py` itself, so it also covers cron, systemd, containers, and direct `python` calls. The operating system releases it when the process exits for any reason, so there is never a stale lock to delete.
 
 ---
 
@@ -168,8 +185,10 @@ run.bat -i C:\path\to\input_pdfs -o C:\path\to\output_bills --delete-originals
 | `--output-dir` | `-o` | **Yes** | — | Directory where split bills are saved |
 | `--as-of-date` | — | No | Today | Reference date for aging calculations (`YYYY-MM-DD`) |
 | `--dry-run` | — | No | `false` | Preview without writing files |
-| `--delete-originals` | — | No | `false` | Move originals to `processed/` or `failed/` |
-| `--strict` | — | No | `false` | Abort on unknown patients or unparseable dates |
+| `--delete-originals` | — | No | `false` | Move originals to `processed/` after all their bills are written |
+| `--strict` | — | No | `false` | Abort on unknown patients, unparseable dates, or stray pages; writes nothing from the failing file |
+| `--force` | — | No | `false` | Write bills even if an earlier run already wrote them |
+| `--min-age` | — | No | `0` | Skip input files modified less than this many seconds ago |
 | `--pdf-pattern` | — | No | `Statements_\d{8}_\d{6}_\d+\.pdf$` | Regex for matching input filenames |
 | `--verbose` | `-v` | No | `false` | Enable debug logging |
 
@@ -178,18 +197,19 @@ run.bat -i C:\path\to\input_pdfs -o C:\path\to\output_bills --delete-originals
 ## How It Works
 
 1. Scans the input directory for PDFs matching the Valant Statements export pattern.
-2. Reads page by page, looking for `ADDRESSEE:` to detect the start of a new patient bill.
-3. Collects all pages for each patient into a single PDF.
+2. Rejects files that are truncated (no `%%EOF` trailer) or password-protected.
+3. Reads every page, looking for `ADDRESSEE:` to detect the start of a new patient bill, and collects each patient's pages. The whole file is read and checked before any bill is written.
 4. Isolates the **activity table** by searching for boundary markers (`Date Ref`, `0-30 Days`, etc.).
-5. Extracts the earliest service date from the table using a tight regex (with a broader fallback in non-strict mode).
+5. Extracts `MM/DD/YYYY` dates from the table, discards dates more than 5 years before or 1 year after the as-of date (birthdates, typos), and uses the earliest remaining one as the service date.
 6. Calculates days overdue against the as-of date and maps to a standard aging bucket:
-   - **0-30 days** → `0-30`
-   - **31-60 days** → `31-60`
-   - **61-90 days** → `61-90`
-   - **90+ days** → `90+`
-7. Names the output file: `Patient Name - MM-DD-YYYY - Bucket.pdf`
-8. Appends a counter (`_1`, `_2`, …) if the filename already exists.
-9. Skips re-writing identical content on re-runs using content hashing.
+   - **0–30 days** → `0-30`
+   - **31–60 days** → `31-60`
+   - **61–90 days** → `61-90`
+   - **91+ days** → `90+`
+7. Names the output file: `Patient Name - MM-DD-YYYY - Bucket.pdf` (patient name capped at 100 characters).
+8. Skips the bill if its content was already written by this or an earlier run.
+9. Writes it to a temporary file, flushes it to disk, then gives it its final name, adding a counter (`_1`, `_2`, …) if that name is taken.
+10. Records the bill in the output directory's manifest, then (with `--delete-originals`) moves the original to `processed/`.
 
 ---
 
@@ -200,8 +220,30 @@ output_bills/
 ├── John Doe - 07-20-2026 - 31-60.pdf
 ├── Jane Smith - 07-20-2026 - 0-30.pdf
 ├── Unknown_Patient - 07-20-2026 - 90+.pdf
-└── John Doe - 07-20-2026 - 31-60_1.pdf   # duplicate avoided
+├── John Doe - 07-20-2026 - 31-60_1.pdf   # a second, different bill for the same patient
+└── .split_bills_manifest.jsonl          # record of bills already written (keep it)
 ```
+
+---
+
+## Re-runs, retries and interruptions
+
+It is always safe to re-run the splitter on the same input, whether after an error, a crash, a power cut, `Ctrl+C`, or a container restart:
+
+- **No partial bills.** Each bill is written to a hidden temporary file (`.split_bills_tmp_*`) and only renamed into place once it is fully on disk. Leftover temporary files from a killed run are removed at the start of the next run.
+- **No duplicates.** Every bill is identified by a fingerprint of its page content, which is stored inside the output PDF and appended to `.split_bills_manifest.jsonl` in the output directory. A later run skips any bill already listed there, even if the as-of date (and therefore the filename) has changed, or the same bill appears in a newer export. Moving or deleting bills from the output directory does not make them get written again; use `--force` for that.
+- **No lost originals.** An original only moves to `processed/` once every bill from it is safely written. Otherwise it stays put and is retried next run.
+
+Keep the manifest file with the output directory. If it is deleted, bills still present in the output directory are re-detected from their embedded fingerprint; bills that were moved away will be written again. Bills created by versions of this tool before the manifest was added carry no fingerprint and are not recognized.
+
+---
+
+## Running on a schedule or in a container
+
+- **Timezone:** the default as-of date is today in the machine's local timezone. Containers usually default to UTC, which in the evening (US time) is already tomorrow, shifting filenames and aging by a day. Set `TZ` (e.g. `TZ=America/New_York`) or pass `--as-of-date`. The timezone in use is printed at startup.
+- **Files arriving while a run starts:** use `--min-age` so files still being copied are left for the next run.
+- **Stopping:** `SIGTERM` (e.g. `podman stop`, `systemctl stop`) is handled; the run stops cleanly and the next run resumes where it left off.
+- **Exit codes:** `0` = success (including "nothing to do"); `1` = at least one file or bill failed, strict-mode abort, or another run holds the lock; `2` = invalid command-line arguments.
 
 ---
 
@@ -210,10 +252,13 @@ output_bills/
 | Symptom | Likely Cause | Solution |
 |---------|-------------|----------|
 | `No matching PDF files found` | Empty directory, wrong path, or filenames don't match the pattern | Check `-i` path; ensure files are named like `Statements_YYYYMMDD_HHMMSS_NNNN.pdf` |
-| `Another instance is running` | Previous run still active or crashed | Remove the lock file: `rm /tmp/splitbills.lock` (Linux/macOS) or `del %TEMP%\splitbills.lock` (Windows) |
-| Error processing a PDF | Corrupted PDF or unexpected layout | File is moved to `failed/`; inspect and re-save as PDF |
-| Bucket always `0-30` | Table markers not found in the PDF | Run with `-v` to inspect extracted text; adjust `--pdf-pattern` if needed |
-| Patient name contains an address | The line after `ADDRESSEE:` is a street address | The script strips house numbers automatically; if it fails, inspect the PDF text extraction |
+| `Another instance is running` | Another run is using the same output (or input) directory | Wait for it to finish. The lock is released automatically when that process exits; there is no lock file to delete |
+| `missing %%EOF trailer` | File is truncated or was still being copied | Re-export or re-copy the file; consider `--min-age` for scheduled runs. The original stays in place |
+| `nothing written from this file` | Corrupted, password-protected, or unexpected layout | Original stays in the input directory; inspect it, fix, and re-run |
+| `belong to no bill` | Pages before the first `ADDRESSEE:` (e.g. a cover page) | The other bills are written but the original is not moved, so the stray pages aren't lost; check them, then move the original yourself |
+| `[SKIP] Already written` | The bill was written by an earlier run | Expected on re-runs. Use `--force` to write it again |
+| Bucket missing or always `0-30` | Service date not found in the activity table | Run with `-v` to see which dates were found and rejected |
+| Patient name looks like an address | The text after `ADDRESSEE:` is empty and the next line starts with a number | The script uses the text before the first comma on that line; inspect the PDF text extraction with `-v` |
 | `ModuleNotFoundError: No module named 'pypdf'` | Dependencies not installed | Run `pip install -r requirements.txt` inside the activated venv |
 | `externally-managed-environment` | Virtual environment not activated | Activate venv first, then run `pip install` |
 
@@ -231,7 +276,7 @@ No. Everything runs offline on your machine.
 Each `ADDRESSEE:` starts a new bill. Multiple bills for the same patient generate separate files with duplication counters if needed.
 
 **Is the aging bucket based on today's date or the export date?**
-The as-of date (today by default, overridable with `--as-of-date`) and the service date from the activity table.
+The as-of date (today in the local timezone by default, overridable with `--as-of-date`) and the service date from the activity table.
 
 **Can I change the aging buckets?**
 Yes. Edit the `AGING_BUCKETS` list in `split_bills.py`.
@@ -246,8 +291,14 @@ By default, only files matching `Statements_YYYYMMDD_HHMMSS_NNNN.pdf` are proces
 - Added content deduplication on re-runs
 - Replaced `print()` with proper logging
 - Cross-platform date formatting
-- Tighter date extraction with fallback patterns
+- Year sanity check on extracted dates (ignores birthdates and typos)
 - Better text handling across page boundaries
+- Crash-safe output writes, persistent manifest so re-runs never duplicate bills
+- Originals are only moved to `processed/` when every bill was written; never overwritten there
+- Strict mode now really aborts, and writes nothing from a file that fails validation
+- Run lock moved from the launcher scripts into the script itself
+- `91+` days is `90+` (90 days is now `61-90`)
+- Added `--force` and `--min-age`
 
 ---
 

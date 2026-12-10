@@ -1,13 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-LOCKFILE=/tmp/splitbills.lock
-
-exec 200>"$LOCKFILE"
-if ! flock -n 200; then
-    echo "Another instance is running. Exiting."
-    exit 1
-fi
+# Overlapping runs are prevented by split_bills.py itself (lock file in the
+# output directory), so cron/systemd/containers calling it directly are covered too.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -20,11 +15,6 @@ fi
 
 source "$SCRIPT_DIR/venv/bin/activate"
 
-# Trap to ensure cleanup on exit
-cleanup() {
-    deactivate 2>/dev/null || true
-}
-trap cleanup EXIT
-
-# Run the refactored script, passing through all arguments
-python3 "$SCRIPT_DIR/split_bills.py" "$@"
+# exec: signals (SIGTERM from systemd/podman stop) go straight to Python,
+# which cleans up its temp files before exiting.
+exec python3 "$SCRIPT_DIR/split_bills.py" "$@"
