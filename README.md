@@ -311,3 +311,7 @@ See the `LICENSE` file for details.
 ## Disclaimer
 
 This tool is **not** affiliated with or endorsed by Valant EHR. It is an independent utility designed to aid in bill processing. You are solely responsible for ensuring HIPAA compliance when handling patient data. Always follow your organization's security and privacy policies.
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository. No thanks needed: I'm not doing this for attention.
