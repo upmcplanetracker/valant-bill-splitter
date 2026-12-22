@@ -1,0 +1,8 @@
+# Patient data must never be committed
+*.pdf
+.split_bills*
+processed/
+
+venv/
+.venv/
+__pycache__/

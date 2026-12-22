@@ -21,7 +21,7 @@ A Python tool that splits combined-patient billing PDFs exported from Valant EHR
 | **Concurrency safety** | A lock in the output directory prevents overlapping runs, however they are started |
 | **Strict mode** | Abort on data quality issues instead of silently using defaults |
 | **Reproducible runs** | Override the as-of date for consistent aging calculations |
-| **Privacy-friendly** | No network access; all processing is local |
+| **Privacy-friendly** | No network access; all processing is local. Links between pages are removed so a bill never carries another patient's page |
 
 ---
 
@@ -128,7 +128,7 @@ Useful for reproducible runs or backdating calculations. Without it, "today" is 
 python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --strict
 ```
 
-In strict mode, each input file is fully checked before anything is written. If a patient name or service date can't be found, or pages appear before the first `ADDRESSEE:`, nothing from that file is written and the run stops with exit code 1.
+In strict mode, each input file is fully checked before anything is written. If a patient name or service date can't be found, pages appear before the first `ADDRESSEE:`, or one page names several patients, nothing from that file is written and the run stops with exit code 1.
 
 ### Re-write bills that were already written
 
@@ -197,7 +197,7 @@ run.bat -i C:\path\to\input_pdfs -o C:\path\to\output_bills --delete-originals
 ## How It Works
 
 1. Scans the input directory for PDFs matching the Valant Statements export pattern.
-2. Rejects files that are truncated (no `%%EOF` trailer) or password-protected.
+2. Rejects files that are truncated (no `%%EOF` trailer), damaged (unreadable pages or page data), or password-protected.
 3. Reads every page, looking for `ADDRESSEE:` to detect the start of a new patient bill, and collects each patient's pages. The whole file is read and checked before any bill is written.
 4. Isolates the **activity table** by searching for boundary markers (`Date Ref`, `0-30 Days`, etc.).
 5. Extracts `MM/DD/YYYY` dates from the table, discards dates more than 5 years before or 1 year after the as-of date (birthdates, typos), and uses the earliest remaining one as the service date.
@@ -231,19 +231,22 @@ output_bills/
 It is always safe to re-run the splitter on the same input, whether after an error, a crash, a power cut, `Ctrl+C`, or a container restart:
 
 - **No partial bills.** Each bill is written to a hidden temporary file (`.split_bills_tmp_*`) and only renamed into place once it is fully on disk. Leftover temporary files from a killed run are removed at the start of the next run.
-- **No duplicates.** Every bill is identified by a fingerprint of its page content, which is stored inside the output PDF and appended to `.split_bills_manifest.jsonl` in the output directory. A later run skips any bill already listed there, even if the as-of date (and therefore the filename) has changed, or the same bill appears in a newer export. Moving or deleting bills from the output directory does not make them get written again; use `--force` for that.
-- **No lost originals.** An original only moves to `processed/` once every bill from it is safely written. Otherwise it stays put and is retried next run.
+- **No duplicates.** Every bill is identified by a fingerprint of its page content (text, images and layout), which is stored inside the output PDF and appended to `.split_bills_manifest.jsonl` in the output directory. A later run skips any bill already listed there, even if the as-of date (and therefore the filename) has changed, or the same bill appears in a newer export. Moving or deleting bills from the output directory does not make them get written again; use `--force` for that.
+- **No lost originals.** An original only moves to `processed/` once every bill from it is safely written, and only if the file did not change during the run. Otherwise it stays put and is retried next run.
 
-Keep the manifest file with the output directory. If it is deleted, bills still present in the output directory are re-detected from their embedded fingerprint; bills that were moved away will be written again. Bills created by versions of this tool before the manifest was added carry no fingerprint and are not recognized.
+Keep the manifest file with the output directory. If it is deleted, bills still present in the output directory are re-detected from their embedded fingerprint; bills that were moved away will be written again. Bills created by versions of this tool before the manifest was added carry no fingerprint and are not recognized. Manifests from the first fingerprint format are upgraded as bills are matched.
+
+> **Repeat statements:** a new statement whose pages are identical to an earlier one (for example, an unchanged balance and no printed statement date) counts as already written and is skipped. Check the `already written (skipped)` count, and use `--force` if you want a new copy.
 
 ---
 
 ## Running on a schedule or in a container
 
-- **Timezone:** the default as-of date is today in the machine's local timezone. Containers usually default to UTC, which in the evening (US time) is already tomorrow, shifting filenames and aging by a day. Set `TZ` (e.g. `TZ=America/New_York`) or pass `--as-of-date`. The timezone in use is printed at startup.
+- **Timezone:** the default as-of date is today in the machine's local timezone. Containers usually default to UTC, which in the evening (US time) is already tomorrow, shifting filenames and aging by a day. Set `TZ` (e.g. `TZ=America/New_York`) or pass `--as-of-date`. The timezone in use is printed at startup. An unknown `TZ` (typo, or no `tzdata` in the image) stops the run instead of silently becoming UTC.
+- **Mounted shares:** a missing output mount looks like an empty directory, so earlier bills are not recognized. The run warns when it has to create the output directory; with systemd, add `RequiresMountsFor=`.
 - **Files arriving while a run starts:** use `--min-age` so files still being copied are left for the next run.
 - **Stopping:** `SIGTERM` (e.g. `podman stop`, `systemctl stop`) is handled; the run stops cleanly and the next run resumes where it left off.
-- **Exit codes:** `0` = success (including "nothing to do"); `1` = at least one file or bill failed, strict-mode abort, or another run holds the lock; `2` = invalid command-line arguments.
+- **Exit codes:** `0` = success (including "nothing to do"); `1` = at least one file or bill failed, strict-mode abort, or another run holds the lock; `2` = invalid command-line arguments; `130`/`143` = stopped by `Ctrl+C`/`SIGTERM` (safe to re-run).
 
 ---
 
@@ -254,6 +257,9 @@ Keep the manifest file with the output directory. If it is deleted, bills still 
 | `No matching PDF files found` | Empty directory, wrong path, or filenames don't match the pattern | Check `-i` path; ensure files are named like `Statements_YYYYMMDD_HHMMSS_NNNN.pdf` |
 | `Another instance is running` | Another run is using the same output (or input) directory | Wait for it to finish. The lock is released automatically when that process exits; there is no lock file to delete |
 | `missing %%EOF trailer` | File is truncated or was still being copied | Re-export or re-copy the file; consider `--min-age` for scheduled runs. The original stays in place |
+| `page(s) but … are readable` / `page data is damaged` | The PDF is damaged, so splitting it would lose or misfile a bill | Re-export it from Valant. The original stays in place |
+| `cannot lock` | The output (or input) filesystem does not support file locks | Use a local folder, or enable locking on the NFS/SMB mount |
+| `no readable text; kept with the bill for` | An image-only page followed that patient's bill | Open the bill and check that the page belongs to that patient |
 | `nothing written from this file` | Corrupted, password-protected, or unexpected layout | Original stays in the input directory; inspect it, fix, and re-run |
 | `belong to no bill` | Pages before the first `ADDRESSEE:` (e.g. a cover page) | The other bills are written but the original is not moved, so the stray pages aren't lost; check them, then move the original yourself |
 | `[SKIP] Already written` | The bill was written by an earlier run | Expected on re-runs. Use `--force` to write it again |
@@ -299,6 +305,9 @@ By default, only files matching `Statements_YYYYMMDD_HHMMSS_NNNN.pdf` are proces
 - Run lock moved from the launcher scripts into the script itself
 - `91+` days is `90+` (90 days is now `61-90`)
 - Added `--force` and `--min-age`
+
+**How do I run the tests?**
+`python -m unittest discover tests` inside the activated venv. They use generated PDFs only.
 
 ---
 
