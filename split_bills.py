@@ -8,18 +8,22 @@ aging buckets.
 Robustness guarantees:
 - Each input file is fully parsed and validated before any bill is written,
   so a bad page or (in --strict) a data-quality issue writes nothing.
+- Damaged inputs (missing pages, undecodable page data) are rejected rather
+  than split with bills missing.
 - Bills are written to a temp file, fsynced, then published under a name that
   is never overwritten; an interrupted run never leaves a truncated bill.
 - Every written bill carries a content key (PDF metadata) and is recorded in
   an append-only manifest in the output directory, so re-runs, retries and
   container restarts skip bills that were already written.
 - An original is moved to processed/ only after every bill from it was
-  written (or was already written) and synced to disk.
+  written (or was already written) and synced to disk, and only if the file
+  did not change while it was being split.
 - A lock in the output directory (and input directory with
   --delete-originals) prevents overlapping runs, however they are launched.
 """
 
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -32,17 +36,22 @@ import signal
 import sys
 import tempfile
 import time
+import zlib
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pypdf import PageObject, PdfReader, PdfWriter
+from pypdf.generic import ArrayObject, NameObject, StreamObject
 
 # ── Configuration ──────────────────────────────────────────────────────────
 
 BILL_START_MARKER = "ADDRESSEE:"
-BILL_START_MARKER_LOWER = BILL_START_MARKER.lower()
+# Text extraction may put a space before the colon, depending on the PDF and pypdf version
+BILL_START_RE = re.compile(r'ADDRESSEE\s*:', re.IGNORECASE)
+UNKNOWN_PATIENT = "Unknown_Patient"
 
 DEFAULT_PDF_PATTERN = r'Statements_\d{8}_\d{6}_\d+\.pdf$'
 
@@ -72,9 +81,23 @@ TMP_PREFIX = ".split_bills_tmp_"
 
 # PDF Info key carrying the bill's content key, so outputs are self-describing
 CONTENT_KEY_META = "/ValantSplitKey"
+# Keys without this prefix were written by versions that hashed content streams only
+KEY_V2_PREFIX = "v2:"
+
+# "/Name Do" in a content stream: draws the image or form called Name
+XOBJECT_DRAW_RE = re.compile(rb'/([^\s/<>\[\](){}%]+)\s+Do\b')
+
+# Files whose mtime is this close to (or after) the manifest's last write are re-checked
+RECOVERY_SLACK_SECONDS = 5
+
+# errno values meaning "this filesystem cannot fsync a directory", not "the write failed"
+FSYNC_UNSUPPORTED = {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}
+# errno values meaning "someone else holds the lock"
+LOCK_HELD = {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, errno.EDEADLK}
 
 # Keep "<name> - MM-DD-YYYY - 61-90_NNN.pdf" well under the 255-byte filename limit
 MAX_NAME_LEN = 100
+MAX_NAME_BYTES = 200
 
 # A complete PDF ends with %%EOF (optionally followed by whitespace)
 EOF_SCAN_BYTES = 2048
@@ -120,13 +143,21 @@ class InputError(Exception):
     """An input file cannot be split safely; nothing from it is written."""
 
 
+class AlreadySplitError(Exception):
+    """An input file is itself a bill written by this tool."""
+
+
 # ── Core Functions ─────────────────────────────────────────────────────────
 
 def clean_filename(name: str) -> str:
-    """Remove filesystem-illegal characters, collapse whitespace, cap length."""
+    """
+    Remove filesystem-illegal characters, collapse whitespace, cap length in
+    characters and bytes (the filesystem limit), and never return a dotfile.
+    """
     cleaned = re.sub(r"[^\w\s\.-]", "", name)
-    cleaned = " ".join(cleaned.split())[:MAX_NAME_LEN].strip()
-    return cleaned if cleaned else "Unknown_Patient"
+    cleaned = " ".join(cleaned.split()).lstrip(". ")[:MAX_NAME_LEN]
+    cleaned = cleaned.encode("utf-8")[:MAX_NAME_BYTES].decode("utf-8", "ignore").strip()
+    return cleaned if cleaned else UNKNOWN_PATIENT
 
 
 def calculate_days_overdue(
@@ -225,12 +256,11 @@ def extract_patient_name(text: str, strict: bool = False) -> str:
     lines = [line.strip() for line in text.split("\n") if line.strip()]
 
     for i, line in enumerate(lines):
-        if BILL_START_MARKER_LOWER not in line.lower():
+        marker = BILL_START_RE.search(line)
+        if not marker:
             continue
 
-        marker_start = line.lower().find(BILL_START_MARKER_LOWER)
-        marker_end = marker_start + len(BILL_START_MARKER)
-        after = line[marker_end:].strip()
+        after = line[marker.end():].strip()
 
         if after:
             logging.debug(f"Found patient name on same line: {after}")
@@ -252,36 +282,145 @@ def extract_patient_name(text: str, strict: bool = False) -> str:
             f"not found or no valid name following it."
         )
 
-    logging.warning("Patient name not found; using 'Unknown_Patient'")
-    return "Unknown_Patient"
+    logging.warning(f"Patient name not found; using '{UNKNOWN_PATIENT}'")
+    return UNKNOWN_PATIENT
 
 
-def compute_content_key(pages: List[PageObject]) -> str:
+def _drawn_xobjects(content: bytes, resources: Any, seen: Set[int]) -> Iterator[StreamObject]:
     """
-    SHA-256 over the bill's page content streams.
-
-    Depends only on the source pages, not on pypdf's serialisation, the run
-    date or the output filename, so the same bill is recognised across runs,
-    across re-exported statement files, and after an --as-of-date change.
+    Images and forms that `content` draws, in drawing order, including those
+    nested in forms. Unused entries of a shared resource dictionary are left
+    out because they belong to other pages.
     """
+    resources = resources.get_object() if resources is not None else {}
+    xobjects = resources.get("/XObject")
+    xobjects = xobjects.get_object() if xobjects is not None else {}
+    for raw_name in dict.fromkeys(XOBJECT_DRAW_RE.findall(content)):
+        obj = xobjects.get("/" + raw_name.decode("latin-1"))
+        obj = obj.get_object() if obj is not None else None
+        if not isinstance(obj, StreamObject) or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        yield obj
+        if obj.get("/Subtype") == "/Form":
+            # A form without its own resources uses those of the page
+            yield from _drawn_xobjects(obj.get_data(), obj.get("/Resources", resources), seen)
+
+
+def _page_content(page: PageObject) -> bytes:
+    """Decoded content stream(s) of a page."""
+    contents = page.get_contents()
+    return contents.get_data() if contents is not None else b""
+
+
+def _check_stream(stream: Any) -> None:
+    """
+    Raise InputError if a Flate stream is damaged. pypdf only logs a warning
+    and returns whatever it could salvage, which would drop or misfile a bill.
+    """
+    stream = stream.get_object()
+    if not isinstance(stream, StreamObject):
+        raise InputError("page data is missing")
+    filters = stream.get("/Filter")
+    filters = filters.get_object() if filters is not None else None
+    first = filters[0] if isinstance(filters, ArrayObject) and filters else filters
+    if first not in ("/FlateDecode", "/Fl"):
+        return
+    try:
+        zlib.decompressobj().decompress(stream._data)
+    except zlib.error as e:
+        raise InputError(f"page data is damaged ({e})") from e
+
+
+def check_page(page: PageObject) -> None:
+    """Raise InputError if the page's content, or a form or image it draws, is damaged."""
+    contents = page.get("/Contents")
+    if contents is None:
+        return
+    contents = contents.get_object()
+    for stream in contents if isinstance(contents, ArrayObject) else [contents]:
+        _check_stream(stream)
+    for obj in _drawn_xobjects(_page_content(page), page.get("/Resources"), set()):
+        _check_stream(obj)
+
+
+def compute_legacy_key(pages: List[PageObject]) -> str:
+    """Key used before v2 (content streams only); needed to honour existing manifests."""
     h = hashlib.sha256()
     for page in pages:
-        contents = page.get_contents()
-        data = contents.get_data() if contents is not None else b""
+        data = _page_content(page)
         h.update(len(data).to_bytes(8, "big"))
         h.update(data)
     return h.hexdigest()
 
 
+def compute_content_key(pages: List[PageObject]) -> str:
+    """
+    SHA-256 over what each page shows: its content stream, the images and
+    forms it draws, and its characters.
+
+    The content stream alone is not enough: pages drawn through a form or
+    image can share an identical stream ("/Fm0 Do"), as can pages using
+    differently encoded font subsets. Fonts are not hashed because a
+    re-export may subset them differently, and characters are sorted without
+    whitespace so that a pypdf upgrade that changes text layout does not
+    change the key. Independent of run date and output filename.
+    """
+    h = hashlib.sha256()
+
+    def add(data: bytes) -> None:
+        h.update(len(data).to_bytes(8, "big"))
+        h.update(data)
+
+    for page in pages:
+        content = _page_content(page)
+        add(content)
+        for obj in _drawn_xobjects(content, page.get("/Resources"), set()):
+            # Images stay encoded: decoding may need optional libraries
+            add(obj.get_data() if obj.get("/Subtype") == "/Form" else obj._data)
+        chars = sorted(c for c in (page.extract_text() or "") if not c.isspace())
+        add("".join(chars).encode("utf-8", "surrogatepass"))
+    return KEY_V2_PREFIX + h.hexdigest()
+
+
+def detach_from_document(page: PageObject) -> None:
+    """
+    Remove references from a page to other pages of the statement file
+    (internal links, form-field trees, article threads). pypdf copies
+    whatever a page refers to, so these would embed other patients' pages in
+    this patient's bill. Web links and the visible appearance are kept.
+    """
+    for page_key in ("/B", "/AA"):
+        page.pop(NameObject(page_key), None)
+    annots = page.get("/Annots")
+    annots = annots.get_object() if annots is not None else None
+    for ref in annots or []:
+        annot = ref.get_object()
+        if not hasattr(annot, "pop"):
+            continue
+        for annot_key in ("/Dest", "/P", "/Parent", "/Popup", "/IRT", "/AA"):
+            annot.pop(NameObject(annot_key), None)
+        action = annot.get("/A")
+        action = action.get_object() if action is not None else None
+        if action is not None and (action.get("/S") != "/URI" or "/Next" in action):
+            annot.pop(NameObject("/A"), None)
+
+
 # ── Filesystem Helpers ─────────────────────────────────────────────────────
 
 def _fsync_dir(directory: Path) -> None:
-    """Persist directory entries (new/renamed files). No-op where unsupported."""
+    """
+    Persist directory entries (new/renamed files). No-op where unsupported
+    (Windows, some SMB/FUSE mounts); real I/O errors propagate.
+    """
     if os.name == "nt":
         return
     fd = os.open(str(directory), os.O_RDONLY)
     try:
         os.fsync(fd)
+    except OSError as e:
+        if e.errno not in FSYNC_UNSUPPORTED:
+            raise
     finally:
         os.close(fd)
 
@@ -321,6 +460,9 @@ def _publish_noclobber(tmp: Path, dest: Path) -> bool:
         os.link(str(tmp), str(dest))
         return True
     except FileExistsError:
+        # A retransmitted NFS LINK reports "exists" for the link it just made
+        with contextlib.suppress(OSError):
+            return os.path.samefile(tmp, dest)
         return False
     except OSError:
         if dest.exists():
@@ -343,7 +485,10 @@ def write_pdf_atomic(writer: PdfWriter, output_dir: Path, stem: str, umask: int)
             f.flush()
             os.fsync(f.fileno())
         # mkstemp creates 0600; keep the permissions a plain open() would give
-        os.chmod(str(tmp), 0o666 & ~umask)
+        try:
+            os.chmod(str(tmp), 0o666 & ~umask)
+        except OSError as e:
+            logging.debug(f"  Could not set permissions on {tmp.name}: {e}")
 
         counter = 0
         while True:
@@ -361,20 +506,46 @@ def write_pdf_atomic(writer: PdfWriter, output_dir: Path, stem: str, umask: int)
 def sweep_stale_tmp(output_dir: Path) -> None:
     """Remove temp files left by a run that was killed mid-write (call under lock)."""
     for p in output_dir.glob(f"{TMP_PREFIX}*"):
-        with contextlib.suppress(FileNotFoundError):
+        try:
             p.unlink()
             logging.info(f"Removed stale temp file from interrupted run: {p.name}")
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logging.warning(f"Could not remove stale temp file {p.name}: {e}")
 
 
 def move_to_processed(src: Path, processed_dir: Path) -> Path:
-    """Move an original into processed/ without overwriting an earlier one."""
+    """
+    Move an original into processed/ without overwriting an earlier one. If
+    processed/ is on another filesystem, the copy is complete and on disk
+    before the original is removed.
+    """
     processed_dir.mkdir(exist_ok=True)
     dest = processed_dir / src.name
     n = 1
     while dest.exists():
         dest = processed_dir / f"{src.stem}_{n}{src.suffix}"
         n += 1
-    shutil.move(str(src), str(dest))
+    try:
+        os.rename(str(src), str(dest))
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        tmp = processed_dir / f"{TMP_PREFIX}{src.name}"
+        try:
+            with open(src, "rb") as fin, open(tmp, "wb") as fout:
+                shutil.copyfileobj(fin, fout)
+                fout.flush()
+                os.fsync(fout.fileno())
+            with contextlib.suppress(OSError):
+                shutil.copystat(str(src), str(tmp))
+            os.replace(str(tmp), str(dest))
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                tmp.unlink()
+        _fsync_dir(processed_dir)
+        src.unlink()
     _fsync_dir(processed_dir)
     _fsync_dir(src.parent)
     return dest
@@ -393,7 +564,10 @@ class RunLock:
         self._fh = None
 
     def acquire(self) -> bool:
-        """Take the lock; False if another process holds it."""
+        """
+        Take the lock; False if another process holds it. Raises OSError if
+        the lock file cannot be opened or the filesystem cannot lock.
+        """
         fh = open(self.path, "a+b")
         try:
             if os.name == "nt":
@@ -403,9 +577,11 @@ class RunLock:
             else:
                 import fcntl
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as e:
             fh.close()
-            return False
+            if e.errno in LOCK_HELD:
+                return False
+            raise OSError(e.errno, f"cannot lock ({e.strerror})", str(self.path)) from e
         self._fh = fh
         return True
 
@@ -436,8 +612,11 @@ class Manifest:
         """Read the manifest, then index any output PDFs it does not list."""
         if not self.output_dir.is_dir():
             return
+        last_write: Optional[float] = None
         if self.path.exists():
-            with open(self.path, encoding="utf-8") as f:
+            last_write = self.path.stat().st_mtime
+            # errors="replace": a block damaged by power loss must cost one line, not the run
+            with open(self.path, encoding="utf-8", errors="replace") as f:
                 for lineno, line in enumerate(f, 1):
                     line = line.strip()
                     if not line:
@@ -450,28 +629,41 @@ class Manifest:
                             f"Ignoring unreadable manifest line {lineno} "
                             f"(likely a write cut off by an interrupted run)"
                         )
-        self._recover_unlisted_outputs()
+        self._recover_unlisted_outputs(last_write)
 
-    def _recover_unlisted_outputs(self) -> None:
-        """Pick up bills published just before a crash but not yet recorded."""
+    def _recover_unlisted_outputs(self, last_write: Optional[float]) -> None:
+        """
+        Pick up bills published just before a crash but not yet recorded. A
+        listed name is re-checked if the file is newer than the manifest: it
+        may be a new bill reusing the name of one that was moved away.
+        """
         listed = set(self.keys.values())
         for p in sorted(self.output_dir.iterdir()):
             if (not p.is_file() or p.suffix.lower() != ".pdf"
-                    or p.name in listed or p.name.startswith(TMP_PREFIX)):
+                    or p.name.startswith(TMP_PREFIX)):
                 continue
             try:
+                if (p.name in listed and last_write is not None
+                        and p.stat().st_mtime < last_write - RECOVERY_SLACK_SECONDS):
+                    continue
                 with open(p, "rb") as fh:
                     meta = PdfReader(fh).metadata
                     key = meta.get(CONTENT_KEY_META) if meta else None
             except Exception as e:
-                logging.debug(f"  Could not read content key from {p.name}: {e}")
+                logging.warning(
+                    f"Could not check whether {p.name} is a recorded bill ({e}); "
+                    f"if it is not, it may be written again"
+                )
                 continue
             if key and str(key) not in self.keys:
                 logging.info(f"Recovered unrecorded output into manifest: {p.name}")
                 self.record(str(key), p.name, source="(recovered)")
 
     def record(self, key: str, filename: str, source: str) -> None:
-        """Remember `key`; on disk, append one fsynced line."""
+        """
+        Remember `key`; on disk, append one fsynced line, first ending any
+        line left incomplete by a crash or full disk so it cannot swallow this one.
+        """
         self.keys[key] = filename
         if not self.persist:
             return
@@ -481,10 +673,18 @@ class Manifest:
             "source": source,
             "written": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         })
-        with open(self.path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        data = line.encode("utf-8") + b"\n"
+        with open(self.path, "a+b") as f:
+            size = f.seek(0, os.SEEK_END)
+            if size:
+                f.seek(size - 1)
+                if f.read(1) != b"\n":
+                    data = b"\n" + data
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        if not size:
+            _fsync_dir(self.output_dir)
 
 
 @dataclass
@@ -499,6 +699,7 @@ class RunContext:
     umask: int
     run_keys: Set[str] = field(default_factory=set)
     planned_names: Set[str] = field(default_factory=set)
+    legacy_claims: Dict[str, str] = field(default_factory=dict)
 
 
 # ── Processing ─────────────────────────────────────────────────────────────
@@ -511,6 +712,14 @@ def load_pdf(file_path: Path) -> PdfReader:
     reader = PdfReader(io.BytesIO(data))
     if reader.is_encrypted and not reader.decrypt(""):
         raise InputError("PDF is password-protected")
+    if reader.metadata and reader.metadata.get(CONTENT_KEY_META):
+        raise AlreadySplitError()
+
+    # pypdf skips page objects it cannot read; compare with the count the file declares
+    declared = reader.trailer["/Root"]["/Pages"].get("/Count")
+    readable = sum(1 for _ in reader.pages)
+    if declared is not None and int(declared) != readable:
+        raise InputError(f"file declares {int(declared)} page(s) but {readable} are readable")
     return reader
 
 
@@ -525,14 +734,36 @@ def split_into_bills(reader: PdfReader, strict: bool) -> Tuple[List[Bill], List[
     orphans: List[int] = []
 
     for page_num, page in enumerate(reader.pages, 1):
+        try:
+            check_page(page)
+        except InputError as e:
+            raise InputError(f"page {page_num}: {e}") from e
         text = page.extract_text() or ""
-        if BILL_START_MARKER_LOWER in text.lower():
+        markers = list(BILL_START_RE.finditer(text))
+        if markers:
             try:
                 patient = extract_patient_name(text, strict)
+                if strict and clean_filename(patient) == UNKNOWN_PATIENT:
+                    raise ValueError(f"Patient name {patient!r} has no usable characters.")
             except ValueError as e:
                 raise ValueError(f"page {page_num}: {e}") from e
+            names = {clean_filename(extract_patient_name(text[m.start():])) for m in markers}
+            if len(names) > 1:
+                if strict:
+                    raise ValueError(
+                        f"page {page_num}: {len(names)} different names after '{BILL_START_MARKER}'"
+                    )
+                logging.warning(
+                    f"  Page {page_num} has {len(names)} different names after "
+                    f"'{BILL_START_MARKER}'; saved as one bill for '{patient}' — check it"
+                )
             bills.append(Bill(patient=patient, first_page=page_num, pages=[page], text=text))
         elif bills:
+            if not text.strip() and _page_content(page).strip():
+                logging.warning(
+                    f"  Page {page_num} has no readable text; kept with the bill for "
+                    f"'{bills[-1].patient}' — check that it belongs there"
+                )
             bills[-1].pages.append(page)
             bills[-1].text += "\n" + text
         else:
@@ -547,6 +778,41 @@ def build_stem(patient_name: str, as_of_date: date, bucket: Optional[str]) -> st
     return f"{clean_filename(patient_name)} - {as_of_date.strftime('%m-%d-%Y')}{bucket_str}"
 
 
+def _written_under_legacy_key(bill: Bill, key: str, ctx: RunContext) -> bool:
+    """
+    True if an earlier version of this tool already wrote this bill.
+
+    Legacy keys can be shared by different bills, so the recorded file is
+    compared when it is still there; otherwise the match is trusted for one
+    bill per run and logged as a warning.
+    """
+    legacy = compute_legacy_key(bill.pages)
+    name = ctx.manifest.keys.get(legacy)
+    if name is None or ctx.legacy_claims.get(legacy, key) != key:
+        return False
+    path = ctx.output_dir / name
+    comparable = False
+    if path.is_file():
+        try:
+            with open(path, "rb") as f:
+                recorded = PdfReader(f)
+                # A different embedded key means a later bill reused the name
+                comparable = (recorded.metadata or {}).get(CONTENT_KEY_META) == legacy
+                if comparable and compute_content_key(list(recorded.pages)) != key:
+                    return False
+        except Exception as e:
+            logging.warning(f"  Existing bill '{name}' is unreadable ({e}); writing a new copy")
+            return False
+    if not comparable:
+        logging.warning(
+            f"  '{bill.patient}' (p.{bill.first_page}) matches '{name}' from an earlier version, "
+            f"which is no longer in the output directory to compare; use --force if it is missing"
+        )
+    ctx.legacy_claims[legacy] = key
+    ctx.manifest.record(key, name, source="(upgraded)")
+    return True
+
+
 def _save_bill(bill: Bill, bucket: Optional[str], source_name: str, ctx: RunContext) -> bool:
     """
     Write one bill unless its content was already written.
@@ -554,9 +820,12 @@ def _save_bill(bill: Bill, bucket: Optional[str], source_name: str, ctx: RunCont
     """
     key = compute_content_key(bill.pages)
 
-    if key in ctx.run_keys or (key in ctx.manifest.keys and not ctx.force):
+    if key in ctx.run_keys or (not ctx.force and (
+            key in ctx.manifest.keys or _written_under_legacy_key(bill, key, ctx))):
+        name = ctx.manifest.keys.get(key, "?")
+        gone = "" if ctx.dry_run or (ctx.output_dir / name).exists() else ", since moved or deleted"
         logging.info(
-            f"  [SKIP] Already written as '{ctx.manifest.keys.get(key, '?')}' "
+            f"  [SKIP] Already written as '{name}'{gone} "
             f"(pages from {source_name} p.{bill.first_page})"
         )
         return False
@@ -573,6 +842,7 @@ def _save_bill(bill: Bill, bucket: Optional[str], source_name: str, ctx: RunCont
 
     writer = PdfWriter()
     for page in bill.pages:
+        detach_from_document(page)
         writer.add_page(page)
     writer.add_metadata({CONTENT_KEY_META: key})
 
@@ -601,6 +871,8 @@ def process_pdf(file_path: Path, ctx: RunContext) -> Tuple[int, int, int]:
         if orphans and ctx.strict:
             raise InputError(f"page(s) {orphans} come before the first '{BILL_START_MARKER}'")
         buckets = [calculate_days_overdue(b.text, ctx.as_of_date, ctx.strict) for b in bills]
+    except AlreadySplitError:
+        raise
     except Exception as e:
         logging.error(f"  ERROR: {file_path.name}: {e} — nothing written from this file")
         return 0, 0, 1
@@ -726,6 +998,32 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _today() -> date:
+    """
+    Today in the local timezone. The C library silently treats an unknown TZ
+    (typo, or no tzdata in a slim container) as UTC, which shifts filenames
+    and aging by a day every evening, so an unusable TZ is an error instead.
+    """
+    tz = os.environ.get("TZ", "").lstrip(":")
+    # Unset, UTC, a file path that exists, or a POSIX rule such as EST5EDT
+    if (tz in ("", "UTC", "GMT") or (os.path.isabs(tz) and os.path.exists(tz))
+            or re.match(r"(<[^>]+>|[A-Za-z]{3,})[+-]?\d", tz)):
+        return date.today()
+    try:
+        return datetime.now(ZoneInfo(tz)).date()
+    except (ZoneInfoNotFoundError, ValueError, OSError) as e:
+        raise InputError(
+            f"timezone TZ='{tz}' is unknown on this system; fix TZ, install tzdata, "
+            f"or pass --as-of-date"
+        ) from e
+
+
+def _file_signature(path: Path) -> Tuple[int, int, int]:
+    """Identity of a file's current content: changes if it is replaced or rewritten."""
+    st = path.stat()
+    return st.st_ino, st.st_size, st.st_mtime_ns
+
+
 def _install_signal_handlers() -> None:
     """Turn SIGTERM (container stop, systemd, kill) into SystemExit so cleanup runs."""
     def _handler(signum, _frame):
@@ -744,15 +1042,24 @@ def _select_inputs(input_dir: Path, pattern: "re.Pattern[str]", min_age: float) 
         if not pattern.match(f.name):
             if f.suffix.lower() == ".pdf":
                 unmatched_pdfs += 1
+                if f.name.lower().startswith("statement"):
+                    logging.warning(f"Not processed, name does not match --pdf-pattern: {f.name}")
                 logging.debug(f"Ignoring (pattern mismatch): {f.name}")
             continue
-        age = now - f.stat().st_mtime
-        if age < min_age:
+        try:
+            age = now - f.stat().st_mtime
+        except FileNotFoundError:
+            logging.warning(f"Skipping {f.name}: it was removed while the run was starting")
+            continue
+        # abs(): a file server's clock may be slightly ahead of this machine's
+        if abs(age) < min_age:
             logging.warning(
                 f"Skipping {f.name}: modified {age:.0f}s ago (< --min-age {min_age:.0f}s); "
                 f"it will be picked up on a later run"
             )
             continue
+        if age < -60:
+            logging.warning(f"{f.name} has a modification time in the future; check the clocks")
         selected.append(f)
     if unmatched_pdfs:
         logging.info(f"Ignored {unmatched_pdfs} PDF(s) not matching --pdf-pattern (use -v to list)")
@@ -763,10 +1070,20 @@ def main() -> int:
     args = parse_args()
     setup_logging(args.verbose)
     _install_signal_handlers()
+    try:
+        return run(args)
+    except (InputError, OSError) as e:
+        logging.error(f"Cannot continue: {e}")
+        return 1
 
-    input_dir = Path(args.input_dir)
-    output_dir = Path(args.output_dir)
-    as_of_date: date = args.as_of_date or date.today()
+
+def run(args: argparse.Namespace) -> int:
+    """Process every matching input file; returns the exit code."""
+    # Absolute, so the log shows where bills really go (run.sh changes directory)
+    input_dir = Path(args.input_dir).resolve()
+    output_dir = Path(args.output_dir).resolve()
+    as_of_date: date = args.as_of_date or _today()
+    logging.info(f"Input: {input_dir} | Output: {output_dir}")
 
     if not input_dir.is_dir():
         logging.error(f"Input directory does not exist: {input_dir}")
@@ -777,10 +1094,16 @@ def main() -> int:
 
     locks: List[RunLock] = []
     try:
+        if not output_dir.exists():
+            logging.warning(
+                f"Output directory does not exist{'' if args.dry_run else ' and will be created'}: "
+                f"{output_dir} — if it should be a mounted share, the mount is missing and "
+                f"bills written earlier will not be recognized"
+            )
         if not args.dry_run:
             output_dir.mkdir(parents=True, exist_ok=True)
             lock_dirs = [output_dir]
-            if args.delete_originals and input_dir.resolve() != output_dir.resolve():
+            if args.delete_originals and not os.path.samefile(input_dir, output_dir):
                 lock_dirs.append(input_dir)
             for d in lock_dirs:
                 lock = RunLock(d)
@@ -825,7 +1148,11 @@ def main() -> int:
 
         for pdf_path in pdfs:
             try:
+                signature = _file_signature(pdf_path)
                 written, skipped, errors = process_pdf(pdf_path, ctx)
+            except AlreadySplitError:
+                logging.info(f"  Ignored: {pdf_path.name} is a bill written by this tool")
+                continue
             except Exception as e:
                 logging.error(f"FATAL ERROR processing {pdf_path.name}: {e}")
                 written, skipped, errors = 0, 0, 1
@@ -842,6 +1169,8 @@ def main() -> int:
 
             if args.delete_originals and not args.dry_run:
                 try:
+                    if _file_signature(pdf_path) != signature:
+                        raise InputError("it changed while being split; the next run will read it again")
                     dest = move_to_processed(pdf_path, processed_dir)
                     logging.info(f"  Moved original to processed/{dest.name}")
                 except Exception as e:

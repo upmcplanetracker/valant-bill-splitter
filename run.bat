@@ -1,5 +1,6 @@
 @echo off
-setlocal enabledelayedexpansion
+REM No delayed expansion: it would strip "!" from folder names passed as arguments
+setlocal
 
 echo ================================
 echo  Valant PDF Bill Splitter
@@ -11,7 +12,7 @@ REM Overlapping runs are prevented by split_bills.py itself (lock file in the
 REM output directory); the lock is released automatically even after Ctrl+C.
 
 if not exist "venv\Scripts\activate.bat" (
-    echo ERROR: Virtual environment not found at %~dp0venv
+    echo ERROR: Virtual environment not found at "%~dp0venv"
     echo Please run: python -m venv venv
     exit /b 1
 )
