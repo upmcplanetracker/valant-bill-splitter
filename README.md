@@ -128,7 +128,7 @@ Useful for reproducible runs or backdating calculations. Without it, "today" is 
 python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --strict
 ```
 
-In strict mode, each input file is fully checked before anything is written. If a patient name or service date can't be found, pages appear before the first `ADDRESSEE:`, or one page names several patients, nothing from that file is written and the run stops with exit code 1.
+In strict mode, each input file is fully checked before anything is written. If a patient name or service date can't be found, pages appear before the first `ADDRESSEE:`, a page has no readable text (it could be the start of another patient's bill), or one page names several patients, nothing from that file is written and the run stops with exit code 1.
 
 ### Re-write bills that were already written
 
@@ -234,6 +234,8 @@ It is always safe to re-run the splitter on the same input, whether after an err
 - **No duplicates.** Every bill is identified by a fingerprint of its page content (text, images and layout), which is stored inside the output PDF and appended to `.split_bills_manifest.jsonl` in the output directory. A later run skips any bill already listed there, even if the as-of date (and therefore the filename) has changed, or the same bill appears in a newer export. Moving or deleting bills from the output directory does not make them get written again; use `--force` for that.
 - **No lost originals.** An original only moves to `processed/` once every bill from it is safely written, and only if the file did not change during the run. Otherwise it stays put and is retried next run.
 
+**Permissions.** Bills, the manifest and any folder the splitter creates are readable by your user only. Bills written by earlier versions, and folders that already existed, keep their permissions; to tighten them: `chmod -R go= /path/to/output_bills`. If another account has to read the bills, give it access yourself (e.g. `chmod g+r`).
+
 Keep the manifest file with the output directory. If it is deleted, bills still present in the output directory are re-detected from their embedded fingerprint; bills that were moved away will be written again. Bills created by versions of this tool before the manifest was added carry no fingerprint and are not recognized. Manifests from the first fingerprint format are upgraded as bills are matched.
 
 > **Repeat statements:** a new statement whose pages are identical to an earlier one (for example, an unchanged balance and no printed statement date) counts as already written and is skipped. Check the `already written (skipped)` count, and use `--force` if you want a new copy.
@@ -242,11 +244,17 @@ Keep the manifest file with the output directory. If it is deleted, bills still 
 
 ## Running on a schedule or in a container
 
+- **Use `--strict`:** nobody is watching the warnings, and a page filed under the wrong patient ends up in that patient's mail. With `--strict` a doubtful file is rejected and the run exits `1`. It also stops there, so newer statements wait until you move or fix that file: make sure a failed run reaches you. For example, daily at 06:10 from `crontab -e` (cron mails you the log if mail is set up):
+
+      MAILTO=you@example.com
+      TZ=America/New_York
+      10 6 * * * /path/to/valant-bill-splitter/run.sh -i /path/to/input_pdfs -o /path/to/output_bills --strict --min-age 60 --delete-originals
+
 - **Timezone:** the default as-of date is today in the machine's local timezone. Containers usually default to UTC, which in the evening (US time) is already tomorrow, shifting filenames and aging by a day. Set `TZ` (e.g. `TZ=America/New_York`) or pass `--as-of-date`. The timezone in use is printed at startup. An unknown `TZ` (typo, or no `tzdata` in the image) stops the run instead of silently becoming UTC.
 - **Mounted shares:** a missing output mount looks like an empty directory, so earlier bills are not recognized. The run warns when it has to create the output directory; with systemd, add `RequiresMountsFor=`.
 - **Files arriving while a run starts:** use `--min-age` so files still being copied are left for the next run.
 - **Stopping:** `SIGTERM` (e.g. `podman stop`, `systemctl stop`) is handled; the run stops cleanly and the next run resumes where it left off.
-- **Exit codes:** `0` = success (including "nothing to do"); `1` = at least one file or bill failed, strict-mode abort, or another run holds the lock; `2` = invalid command-line arguments; `130`/`143` = stopped by `Ctrl+C`/`SIGTERM` (safe to re-run).
+- **Exit codes:** `0` = success (including "nothing to do"); `1` = at least one file or bill failed, strict-mode abort, or another run holds the lock; `2` = invalid command-line arguments; `129`/`130`/`143` = stopped by `SIGHUP` (terminal closed)/`Ctrl+C`/`SIGTERM` (safe to re-run).
 
 ---
 
@@ -259,7 +267,7 @@ Keep the manifest file with the output directory. If it is deleted, bills still 
 | `missing %%EOF trailer` | File is truncated or was still being copied | Re-export or re-copy the file; consider `--min-age` for scheduled runs. The original stays in place |
 | `page(s) but … are readable` / `page data is damaged` | The PDF is damaged, so splitting it would lose or misfile a bill | Re-export it from Valant. The original stays in place |
 | `cannot lock` | The output (or input) filesystem does not support file locks | Use a local folder, or enable locking on the NFS/SMB mount |
-| `no readable text; kept with the bill for` | An image-only page followed that patient's bill | Open the bill and check that the page belongs to that patient |
+| `no readable text; kept with the bill for` | An image-only page followed that patient's bill | Open the bill and check that the page belongs to that patient. `--strict` rejects the file instead |
 | `nothing written from this file` | Corrupted, password-protected, or unexpected layout | Original stays in the input directory; inspect it, fix, and re-run |
 | `belong to no bill` | Pages before the first `ADDRESSEE:` (e.g. a cover page) | The other bills are written but the original is not moved, so the stray pages aren't lost; check them, then move the original yourself |
 | `[SKIP] Already written` | The bill was written by an earlier run | Expected on re-runs. Use `--force` to write it again |

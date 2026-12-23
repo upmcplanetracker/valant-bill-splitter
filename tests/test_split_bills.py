@@ -5,6 +5,7 @@ import errno
 import json
 import logging
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -163,6 +164,9 @@ class SplitterTest(unittest.TestCase):
 
     def test_page_without_text_warns(self):
         self.write(bill("Al A"), [])
+        code, log = self.run_cli("--strict")
+        self.assertEqual((code, self.bills()), (1, []))
+        self.assertIn("may belong to another patient", log)
         self.assertIn("no readable text", self.run_cli()[1])
 
     def test_two_patients_on_one_page(self):
@@ -265,6 +269,19 @@ class SplitterTest(unittest.TestCase):
                 with self.assertRaises(OSError) if raises else contextlib.nullcontext():
                     sb._fsync_dir(self.out)
 
+    @unittest.skipIf(os.name == "nt", "POSIX only")
+    def test_everything_written_is_owner_only(self):
+        self.write(bill("Al A"))
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        self.manifest.touch(0o644)  # as left by earlier versions
+        out = self.out / "new"
+        self.run_cli("--delete-originals")
+        self.run_cli("--force", out=out)  # original moved away: only creates the directory
+        paths = [*self.out.iterdir(), out, self.inp / "processed"]
+        self.assertGreaterEqual(len(paths), 5)
+        self.assertEqual([p.name for p in paths if p.stat().st_mode & 0o077], [])
+
     def test_nfs_link_retry_is_not_a_collision(self):
         real, calls = os.link, []
 
@@ -289,6 +306,48 @@ class SplitterTest(unittest.TestCase):
             self.assertEqual(self.run_cli("--delete-originals")[0], 0)
         self.assertFalse(self.src.exists())
         self.assertEqual((self.inp / "processed" / NAME).read_bytes(), original)
+
+    def test_move_across_filesystems_resumes_after_kill(self):
+        self.write(bill("Al A"))
+        original = self.src.read_bytes()
+        done = self.inp / "processed"
+        done.mkdir()
+        (done / f"{sb.TMP_PREFIX}old.pdf").write_bytes(b"cut off")
+        real = Path.unlink
+
+        def killed(path, *args, **kwargs):
+            if path == self.src.resolve():
+                raise SystemExit(9)
+            real(path, *args, **kwargs)
+
+        with mock.patch.object(sb.os, "rename", side_effect=OSError(errno.EXDEV, "x")):
+            with mock.patch.object(Path, "unlink", killed), self.assertRaises(SystemExit):
+                self.run_cli("--delete-originals")
+            self.assertEqual(self.run_cli("--delete-originals")[0], 0)
+            self.assertFalse(self.src.exists())
+            self.assertEqual([p.name for p in done.iterdir()], [NAME])
+            # A different export under the same name is still kept next to it
+            self.write(bill("Bo B"))
+            self.assertEqual(self.run_cli("--delete-originals")[0], 0)
+        self.assertEqual(len(list(done.iterdir())), 2)
+        self.assertEqual((done / NAME).read_bytes(), original)
+
+    def test_min_age_must_be_finite(self):
+        for value in ("nan", "inf", "-1", "x"):
+            with self.subTest(value=value), self.assertRaises(sb.argparse.ArgumentTypeError):
+                sb._parse_min_age(value)
+
+    @unittest.skipIf(os.name == "nt", "POSIX only")
+    def test_sighup_cleans_up_unless_ignored(self):
+        for start, installed in ((signal.SIG_DFL, True), (signal.SIG_IGN, False)):
+            old = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGTERM)}
+            try:
+                signal.signal(signal.SIGHUP, start)
+                sb._install_signal_handlers()
+                self.assertEqual(signal.getsignal(signal.SIGHUP) is not start, installed)
+            finally:
+                for s, handler in old.items():
+                    signal.signal(s, handler)
 
     @unittest.skipIf(os.name == "nt", "POSIX only")
     def test_lock_errors_are_told_apart(self):

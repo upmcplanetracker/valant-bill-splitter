@@ -24,8 +24,10 @@ Robustness guarantees:
 
 import contextlib
 import errno
+import filecmp
 import hashlib
 import io
+import itertools
 import json
 import logging
 import os
@@ -425,13 +427,6 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
-def _current_umask() -> int:
-    """Read the process umask (os.umask has no read-only form)."""
-    mask = os.umask(0)
-    os.umask(mask)
-    return mask
-
-
 def _candidate_name(stem: str, counter: int) -> str:
     """'stem.pdf', then 'stem_1.pdf', 'stem_2.pdf', …"""
     return f"{stem}.pdf" if counter == 0 else f"{stem}_{counter}.pdf"
@@ -471,11 +466,11 @@ def _publish_noclobber(tmp: Path, dest: Path) -> bool:
         return True
 
 
-def write_pdf_atomic(writer: PdfWriter, output_dir: Path, stem: str, umask: int) -> Path:
+def write_pdf_atomic(writer: PdfWriter, output_dir: Path, stem: str) -> Path:
     """
     Write `writer` to `output_dir` under the first free name derived from
     `stem`. The file appears complete or not at all; existing files are
-    never overwritten.
+    never overwritten. It is readable by its owner only (mkstemp's mode).
     """
     fd, tmp_name = tempfile.mkstemp(prefix=TMP_PREFIX, suffix=".pdf", dir=str(output_dir))
     tmp = Path(tmp_name)
@@ -484,11 +479,6 @@ def write_pdf_atomic(writer: PdfWriter, output_dir: Path, stem: str, umask: int)
             writer.write(f)
             f.flush()
             os.fsync(f.fileno())
-        # mkstemp creates 0600; keep the permissions a plain open() would give
-        try:
-            os.chmod(str(tmp), 0o666 & ~umask)
-        except OSError as e:
-            logging.debug(f"  Could not set permissions on {tmp.name}: {e}")
 
         counter = 0
         while True:
@@ -504,7 +494,7 @@ def write_pdf_atomic(writer: PdfWriter, output_dir: Path, stem: str, umask: int)
 
 
 def sweep_stale_tmp(output_dir: Path) -> None:
-    """Remove temp files left by a run that was killed mid-write (call under lock)."""
+    """Remove temp files left in a directory by a run killed mid-write (call under lock)."""
     for p in output_dir.glob(f"{TMP_PREFIX}*"):
         try:
             p.unlink()
@@ -519,19 +509,28 @@ def move_to_processed(src: Path, processed_dir: Path) -> Path:
     """
     Move an original into processed/ without overwriting an earlier one. If
     processed/ is on another filesystem, the copy is complete and on disk
-    before the original is removed.
+    before the original is removed; a copy that a killed run completed without
+    getting to remove the original is reused instead of archived twice.
     """
     processed_dir.mkdir(exist_ok=True)
-    dest = processed_dir / src.name
-    n = 1
-    while dest.exists():
-        dest = processed_dir / f"{src.stem}_{n}{src.suffix}"
-        n += 1
+    sweep_stale_tmp(processed_dir)
+    names = (processed_dir / f"{src.stem}{f'_{n}' if n else ''}{src.suffix}"
+             for n in itertools.count())
+    existing = list(itertools.takewhile(Path.exists, names))
+    dest = processed_dir / f"{src.stem}{f'_{len(existing)}' if existing else ''}{src.suffix}"
     try:
         os.rename(str(src), str(dest))
     except OSError as e:
         if e.errno != errno.EXDEV:
             raise
+        for copy in existing:
+            if filecmp.cmp(str(src), str(copy), shallow=False):
+                with open(copy, "rb+") as f:  # the killed run may not have synced it
+                    os.fsync(f.fileno())
+                _fsync_dir(processed_dir)
+                src.unlink()
+                _fsync_dir(src.parent)
+                return copy
         tmp = processed_dir / f"{TMP_PREFIX}{src.name}"
         try:
             with open(src, "rb") as fin, open(tmp, "wb") as fout:
@@ -615,6 +614,10 @@ class Manifest:
         last_write: Optional[float] = None
         if self.path.exists():
             last_write = self.path.stat().st_mtime
+            if self.persist:
+                # It lists patient names; earlier versions left it readable by others
+                with contextlib.suppress(OSError):
+                    os.chmod(self.path, 0o600)
             # errors="replace": a block damaged by power loss must cost one line, not the run
             with open(self.path, encoding="utf-8", errors="replace") as f:
                 for lineno, line in enumerate(f, 1):
@@ -696,7 +699,6 @@ class RunContext:
     strict: bool
     force: bool
     manifest: Manifest
-    umask: int
     run_keys: Set[str] = field(default_factory=set)
     planned_names: Set[str] = field(default_factory=set)
     legacy_claims: Dict[str, str] = field(default_factory=dict)
@@ -760,6 +762,10 @@ def split_into_bills(reader: PdfReader, strict: bool) -> Tuple[List[Bill], List[
             bills.append(Bill(patient=patient, first_page=page_num, pages=[page], text=text))
         elif bills:
             if not text.strip() and _page_content(page).strip():
+                if strict:
+                    raise ValueError(
+                        f"page {page_num}: no readable text, so it may belong to another patient"
+                    )
                 logging.warning(
                     f"  Page {page_num} has no readable text; kept with the bill for "
                     f"'{bills[-1].patient}' — check that it belongs there"
@@ -846,7 +852,7 @@ def _save_bill(bill: Bill, bucket: Optional[str], source_name: str, ctx: RunCont
         writer.add_page(page)
     writer.add_metadata({CONTENT_KEY_META: key})
 
-    output_path = write_pdf_atomic(writer, ctx.output_dir, stem, ctx.umask)
+    output_path = write_pdf_atomic(writer, ctx.output_dir, stem)
     ctx.run_keys.add(key)
     ctx.manifest.record(key, output_path.name, source_name)
     logging.info(f"  -> Saved: {output_path.name}")
@@ -920,8 +926,8 @@ def _parse_min_age(value: str) -> float:
         seconds = float(value)
     except ValueError:
         raise argparse.ArgumentTypeError(f"invalid number of seconds '{value}'")
-    if seconds < 0:
-        raise argparse.ArgumentTypeError("--min-age must be >= 0")
+    if not 0 <= seconds < float("inf"):  # NaN would silently switch the check off
+        raise argparse.ArgumentTypeError("--min-age must be a finite number >= 0")
     return seconds
 
 
@@ -1025,10 +1031,16 @@ def _file_signature(path: Path) -> Tuple[int, int, int]:
 
 
 def _install_signal_handlers() -> None:
-    """Turn SIGTERM (container stop, systemd, kill) into SystemExit so cleanup runs."""
+    """
+    Turn SIGTERM (container stop, systemd, kill) and SIGHUP (terminal or SSH
+    session closed; not on Windows) into SystemExit so cleanup runs.
+    """
     def _handler(signum, _frame):
         raise SystemExit(128 + signum)
     signal.signal(signal.SIGTERM, _handler)
+    # Left ignored under nohup, which is how the user asked to survive it
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, _handler)
 
 
 def _select_inputs(input_dir: Path, pattern: "re.Pattern[str]", min_age: float) -> List[Path]:
@@ -1067,6 +1079,8 @@ def _select_inputs(input_dir: Path, pattern: "re.Pattern[str]", min_age: float) 
 
 
 def main() -> int:
+    # Bills, manifest and any directory created here hold patient data: owner only
+    os.umask(0o077)
     args = parse_args()
     setup_logging(args.verbose)
     _install_signal_handlers()
@@ -1141,7 +1155,6 @@ def run(args: argparse.Namespace) -> int:
             strict=args.strict,
             force=args.force,
             manifest=manifest,
-            umask=_current_umask(),
         )
         processed_dir = input_dir / "processed"
         total_written = total_skipped = total_errors = 0
