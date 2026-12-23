@@ -23,7 +23,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, python: "3.9", pypdf: "pypdf==4.0.0" } # oldest supported
+          # Oldest supported. Pinned: setup-python has no 3.9 build for Ubuntu 26.04 (now ubuntu-latest).
+          - { os: ubuntu-24.04, python: "3.9", pypdf: "pypdf==4.0.0" }
           - { os: ubuntu-latest, python: "3.14" }
           - { os: windows-latest, python: "3.14" }
           - { os: macos-latest, python: "3.14" }
