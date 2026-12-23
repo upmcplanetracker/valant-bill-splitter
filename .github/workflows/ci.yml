@@ -27,7 +27,8 @@ jobs:
           - { os: ubuntu-24.04, python: "3.9", pypdf: "pypdf==4.0.0" }
           - { os: ubuntu-latest, python: "3.14" }
           - { os: windows-latest, python: "3.14" }
-          - { os: macos-latest, python: "3.14" }
+          # Intel pool: macos-latest (arm64) jobs were cancelled after 15 min without ever getting a runner.
+          - { os: macos-26-intel, python: "3.14" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
