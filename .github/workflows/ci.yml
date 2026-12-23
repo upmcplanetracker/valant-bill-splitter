@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.9", pypdf: "pypdf==4.0.0" } # oldest supported
+          - { os: ubuntu-latest, python: "3.14" }
+          - { os: windows-latest, python: "3.14" }
+          - { os: macos-latest, python: "3.14" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install into venv, as in the README
+        run: |
+          python -m venv venv
+          if [[ "$RUNNER_OS" == Windows ]]; then bin=venv/Scripts; else bin=venv/bin; fi
+          "$bin/python" -m pip install -r requirements.txt ${{ matrix.pypdf }}
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+      - name: Tests
+        run: '"$BIN/python" -m unittest discover tests'
+      - name: Launcher (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: bash run.sh --help
+      - name: Launcher (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: run.bat --help
+      - name: ShellCheck
+        if: matrix.os == 'ubuntu-latest'
+        run: shellcheck -S warning -e SC1091 run.sh # SC1091: the venv is not in the repo
