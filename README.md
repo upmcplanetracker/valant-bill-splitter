@@ -234,6 +234,8 @@ It is always safe to re-run the splitter on the same input, whether after an err
 - **No duplicates.** Every bill is identified by a fingerprint of its page content (text, images and layout), which is stored inside the output PDF and appended to `.split_bills_manifest.jsonl` in the output directory. A later run skips any bill already listed there, even if the as-of date (and therefore the filename) has changed, or the same bill appears in a newer export. Moving or deleting bills from the output directory does not make them get written again; use `--force` for that.
 - **No lost originals.** An original only moves to `processed/` once every bill from it is safely written, and only if the file did not change during the run. Otherwise it stays put and is retried next run.
 
+**Permissions.** Bills, the manifest and any folder the splitter creates are readable by your user only. Bills written by earlier versions, and folders that already existed, keep their permissions; to tighten them: `chmod -R go= /path/to/output_bills`. If another account has to read the bills, give it access yourself (e.g. `chmod g+r`).
+
 Keep the manifest file with the output directory. If it is deleted, bills still present in the output directory are re-detected from their embedded fingerprint; bills that were moved away will be written again. Bills created by versions of this tool before the manifest was added carry no fingerprint and are not recognized. Manifests from the first fingerprint format are upgraded as bills are matched.
 
 > **Repeat statements:** a new statement whose pages are identical to an earlier one (for example, an unchanged balance and no printed statement date) counts as already written and is skipped. Check the `already written (skipped)` count, and use `--force` if you want a new copy.
@@ -241,6 +243,12 @@ Keep the manifest file with the output directory. If it is deleted, bills still 
 ---
 
 ## Running on a schedule or in a container
+
+- **Use `--strict`:** nobody is watching the warnings, and a page filed under the wrong patient ends up in that patient's mail. With `--strict` a doubtful file is rejected and the run exits `1`. It also stops there, so newer statements wait until you move or fix that file: make sure a failed run reaches you. For example, daily at 06:10 from `crontab -e` (cron mails you the log if mail is set up):
+
+      MAILTO=you@example.com
+      TZ=America/New_York
+      10 6 * * * /path/to/valant-bill-splitter/run.sh -i /path/to/input_pdfs -o /path/to/output_bills --strict --min-age 60 --delete-originals
 
 - **Timezone:** the default as-of date is today in the machine's local timezone. Containers usually default to UTC, which in the evening (US time) is already tomorrow, shifting filenames and aging by a day. Set `TZ` (e.g. `TZ=America/New_York`) or pass `--as-of-date`. The timezone in use is printed at startup. An unknown `TZ` (typo, or no `tzdata` in the image) stops the run instead of silently becoming UTC.
 - **Mounted shares:** a missing output mount looks like an empty directory, so earlier bills are not recognized. The run warns when it has to create the output directory; with systemd, add `RequiresMountsFor=`.

@@ -427,13 +427,6 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
-def _current_umask() -> int:
-    """Read the process umask (os.umask has no read-only form)."""
-    mask = os.umask(0)
-    os.umask(mask)
-    return mask
-
-
 def _candidate_name(stem: str, counter: int) -> str:
     """'stem.pdf', then 'stem_1.pdf', 'stem_2.pdf', …"""
     return f"{stem}.pdf" if counter == 0 else f"{stem}_{counter}.pdf"
@@ -473,11 +466,11 @@ def _publish_noclobber(tmp: Path, dest: Path) -> bool:
         return True
 
 
-def write_pdf_atomic(writer: PdfWriter, output_dir: Path, stem: str, umask: int) -> Path:
+def write_pdf_atomic(writer: PdfWriter, output_dir: Path, stem: str) -> Path:
     """
     Write `writer` to `output_dir` under the first free name derived from
     `stem`. The file appears complete or not at all; existing files are
-    never overwritten.
+    never overwritten. It is readable by its owner only (mkstemp's mode).
     """
     fd, tmp_name = tempfile.mkstemp(prefix=TMP_PREFIX, suffix=".pdf", dir=str(output_dir))
     tmp = Path(tmp_name)
@@ -486,11 +479,6 @@ def write_pdf_atomic(writer: PdfWriter, output_dir: Path, stem: str, umask: int)
             writer.write(f)
             f.flush()
             os.fsync(f.fileno())
-        # mkstemp creates 0600; keep the permissions a plain open() would give
-        try:
-            os.chmod(str(tmp), 0o666 & ~umask)
-        except OSError as e:
-            logging.debug(f"  Could not set permissions on {tmp.name}: {e}")
 
         counter = 0
         while True:
@@ -626,6 +614,10 @@ class Manifest:
         last_write: Optional[float] = None
         if self.path.exists():
             last_write = self.path.stat().st_mtime
+            if self.persist:
+                # It lists patient names; earlier versions left it readable by others
+                with contextlib.suppress(OSError):
+                    os.chmod(self.path, 0o600)
             # errors="replace": a block damaged by power loss must cost one line, not the run
             with open(self.path, encoding="utf-8", errors="replace") as f:
                 for lineno, line in enumerate(f, 1):
@@ -707,7 +699,6 @@ class RunContext:
     strict: bool
     force: bool
     manifest: Manifest
-    umask: int
     run_keys: Set[str] = field(default_factory=set)
     planned_names: Set[str] = field(default_factory=set)
     legacy_claims: Dict[str, str] = field(default_factory=dict)
@@ -861,7 +852,7 @@ def _save_bill(bill: Bill, bucket: Optional[str], source_name: str, ctx: RunCont
         writer.add_page(page)
     writer.add_metadata({CONTENT_KEY_META: key})
 
-    output_path = write_pdf_atomic(writer, ctx.output_dir, stem, ctx.umask)
+    output_path = write_pdf_atomic(writer, ctx.output_dir, stem)
     ctx.run_keys.add(key)
     ctx.manifest.record(key, output_path.name, source_name)
     logging.info(f"  -> Saved: {output_path.name}")
@@ -1088,6 +1079,8 @@ def _select_inputs(input_dir: Path, pattern: "re.Pattern[str]", min_age: float) 
 
 
 def main() -> int:
+    # Bills, manifest and any directory created here hold patient data: owner only
+    os.umask(0o077)
     args = parse_args()
     setup_logging(args.verbose)
     _install_signal_handlers()
@@ -1162,7 +1155,6 @@ def run(args: argparse.Namespace) -> int:
             strict=args.strict,
             force=args.force,
             manifest=manifest,
-            umask=_current_umask(),
         )
         processed_dir = input_dir / "processed"
         total_written = total_skipped = total_errors = 0

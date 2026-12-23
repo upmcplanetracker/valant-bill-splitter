@@ -269,6 +269,19 @@ class SplitterTest(unittest.TestCase):
                 with self.assertRaises(OSError) if raises else contextlib.nullcontext():
                     sb._fsync_dir(self.out)
 
+    @unittest.skipIf(os.name == "nt", "POSIX only")
+    def test_everything_written_is_owner_only(self):
+        self.write(bill("Al A"))
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        self.manifest.touch(0o644)  # as left by earlier versions
+        out = self.out / "new"
+        self.run_cli("--delete-originals")
+        self.run_cli("--force", out=out)  # original moved away: only creates the directory
+        paths = [*self.out.iterdir(), out, self.inp / "processed"]
+        self.assertGreaterEqual(len(paths), 5)
+        self.assertEqual([p.name for p in paths if p.stat().st_mode & 0o077], [])
+
     def test_nfs_link_retry_is_not_a_collision(self):
         real, calls = os.link, []
 
