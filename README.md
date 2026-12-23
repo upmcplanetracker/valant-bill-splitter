@@ -128,7 +128,7 @@ Useful for reproducible runs or backdating calculations. Without it, "today" is 
 python split_bills.py -i /path/to/input_pdfs -o /path/to/output_bills --strict
 ```
 
-In strict mode, each input file is fully checked before anything is written. If a patient name or service date can't be found, pages appear before the first `ADDRESSEE:`, or one page names several patients, nothing from that file is written and the run stops with exit code 1.
+In strict mode, each input file is fully checked before anything is written. If a patient name or service date can't be found, pages appear before the first `ADDRESSEE:`, a page has no readable text (it could be the start of another patient's bill), or one page names several patients, nothing from that file is written and the run stops with exit code 1.
 
 ### Re-write bills that were already written
 
@@ -246,7 +246,7 @@ Keep the manifest file with the output directory. If it is deleted, bills still 
 - **Mounted shares:** a missing output mount looks like an empty directory, so earlier bills are not recognized. The run warns when it has to create the output directory; with systemd, add `RequiresMountsFor=`.
 - **Files arriving while a run starts:** use `--min-age` so files still being copied are left for the next run.
 - **Stopping:** `SIGTERM` (e.g. `podman stop`, `systemctl stop`) is handled; the run stops cleanly and the next run resumes where it left off.
-- **Exit codes:** `0` = success (including "nothing to do"); `1` = at least one file or bill failed, strict-mode abort, or another run holds the lock; `2` = invalid command-line arguments; `130`/`143` = stopped by `Ctrl+C`/`SIGTERM` (safe to re-run).
+- **Exit codes:** `0` = success (including "nothing to do"); `1` = at least one file or bill failed, strict-mode abort, or another run holds the lock; `2` = invalid command-line arguments; `129`/`130`/`143` = stopped by `SIGHUP` (terminal closed)/`Ctrl+C`/`SIGTERM` (safe to re-run).
 
 ---
 
@@ -259,7 +259,7 @@ Keep the manifest file with the output directory. If it is deleted, bills still 
 | `missing %%EOF trailer` | File is truncated or was still being copied | Re-export or re-copy the file; consider `--min-age` for scheduled runs. The original stays in place |
 | `page(s) but … are readable` / `page data is damaged` | The PDF is damaged, so splitting it would lose or misfile a bill | Re-export it from Valant. The original stays in place |
 | `cannot lock` | The output (or input) filesystem does not support file locks | Use a local folder, or enable locking on the NFS/SMB mount |
-| `no readable text; kept with the bill for` | An image-only page followed that patient's bill | Open the bill and check that the page belongs to that patient |
+| `no readable text; kept with the bill for` | An image-only page followed that patient's bill | Open the bill and check that the page belongs to that patient. `--strict` rejects the file instead |
 | `nothing written from this file` | Corrupted, password-protected, or unexpected layout | Original stays in the input directory; inspect it, fix, and re-run |
 | `belong to no bill` | Pages before the first `ADDRESSEE:` (e.g. a cover page) | The other bills are written but the original is not moved, so the stray pages aren't lost; check them, then move the original yourself |
 | `[SKIP] Already written` | The bill was written by an earlier run | Expected on re-runs. Use `--force` to write it again |
